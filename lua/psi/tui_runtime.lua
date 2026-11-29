@@ -5678,10 +5678,14 @@ local function apply_action(state, action, arg)
 end
 
 function chat.normalize_pasted_text(text)
-  return tui_text
-    .normalize_line_endings(text)
-    :gsub("\t", "    ")
-    :gsub("[%z\1-\8\11\12\14-\31\127]", "")
+  text = tui_text.normalize_line_endings(text)
+  if text:find("\t", 1, true) then
+    text = text:gsub("\t", "    ")
+  end
+  if text:find("[%z\1-\8\11\12\14-\31\127]") then
+    text = text:gsub("[%z\1-\8\11\12\14-\31\127]", "")
+  end
+  return text
 end
 
 local function handle_key_event(state, event)

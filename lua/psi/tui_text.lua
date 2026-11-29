@@ -33,7 +33,11 @@ local BYTE_CR = 13
 local BYTE_ESC = 27
 
 function M.normalize_line_endings(text)
-  return (tostring(text or EMPTY):gsub("\r\n", "\n"):gsub("\r", "\n"))
+  text = tostring(text or EMPTY)
+  if not text:find("\r", 1, true) then
+    return text
+  end
+  return (text:gsub("\r\n", "\n"):gsub("\r", "\n"))
 end
 
 local function read_escape(text, i)

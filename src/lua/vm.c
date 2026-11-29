@@ -802,6 +802,17 @@ static long psi_vm_tui_previous_cursor_row = 0;
 static long psi_vm_tui_previous_cursor_col = 0;
 static int psi_vm_tui_previous_cursor_visible = 0;
 static int psi_vm_tui_discard_escape_final = 0;
+static unsigned char psi_vm_tui_input_buf[4096];
+static size_t psi_vm_tui_input_pos = 0u;
+static size_t psi_vm_tui_input_len = 0u;
+static int psi_vm_tui_in_paste = 0;
+
+static void psi_vm_tui_reset_input_state(void) {
+    psi_vm_tui_input_pos = 0u;
+    psi_vm_tui_input_len = 0u;
+    psi_vm_tui_in_paste = 0;
+    psi_vm_tui_discard_escape_final = 0;
+}
 
 static void psi_vm_tui_reset_render_cache(void) {
     if (psi_vm_tui_previous_lines != NULL) {
@@ -819,22 +830,35 @@ static void psi_vm_tui_reset_render_cache(void) {
     psi_vm_tui_previous_cursor_visible = 0;
 }
 
-static int psi_vm_tui_read_byte(int timeout_ms) {
+static int psi_vm_tui_fill_input(int timeout_ms) {
     struct pollfd pfd;
-    unsigned char ch;
+    ssize_t n;
     int result;
 
+    if (psi_vm_tui_input_pos < psi_vm_tui_input_len) {
+        return 1;
+    }
     pfd.fd = STDIN_FILENO;
     pfd.events = POLLIN;
     pfd.revents = 0;
     result = poll(&pfd, 1, timeout_ms);
     if (result <= 0 || (pfd.revents & POLLIN) == 0) {
+        return 0;
+    }
+    n = read(STDIN_FILENO, psi_vm_tui_input_buf, sizeof(psi_vm_tui_input_buf));
+    if (n <= 0) {
+        return 0;
+    }
+    psi_vm_tui_input_pos = 0u;
+    psi_vm_tui_input_len = (size_t)n;
+    return 1;
+}
+
+static int psi_vm_tui_read_byte(int timeout_ms) {
+    if (!psi_vm_tui_fill_input(timeout_ms)) {
         return -1;
     }
-    if (read(STDIN_FILENO, &ch, 1) != 1) {
-        return -1;
-    }
-    return (int)ch;
+    return (int)psi_vm_tui_input_buf[psi_vm_tui_input_pos++];
 }
 
 static void psi_vm_tui_write(const char *text) {
@@ -956,6 +980,7 @@ static int psi_vm_tui_suspend(void) {
     kill(getpid(), SIGTSTP);
     sigprocmask(SIG_SETMASK, &prev_mask, NULL);
     sigaction(SIGTSTP, &prev, NULL);
+    psi_vm_tui_reset_input_state();
     return psi_tui_resume_terminal();
 }
 
@@ -1160,20 +1185,26 @@ static const char *psi_vm_tui_escape_sequence_key(const char *sequence) {
     return NULL;
 }
 
+static size_t psi_vm_tui_utf8_tail_len(unsigned int lead) {
+    if (lead < PSI_VM_TUI_UTF8_LEAD_TWO_MIN || lead > PSI_VM_TUI_UTF8_LEAD_FOUR_MAX) {
+        return 0u;
+    }
+    if (lead <= PSI_VM_TUI_UTF8_LEAD_TWO_MAX) {
+        return 1u;
+    }
+    if (lead <= PSI_VM_TUI_UTF8_LEAD_THREE_MAX) {
+        return 2u;
+    }
+    return 3u;
+}
+
 static int psi_vm_tui_read_utf8_tail(unsigned int lead, char *out, size_t out_size) {
     size_t expected;
     size_t i;
 
-    if (out == NULL || out_size < PSI_VM_TUI_UTF8_TEXT_MIN_BUFFER ||
-        lead < PSI_VM_TUI_UTF8_LEAD_TWO_MIN || lead > PSI_VM_TUI_UTF8_LEAD_FOUR_MAX) {
+    expected = psi_vm_tui_utf8_tail_len(lead);
+    if (out == NULL || out_size < PSI_VM_TUI_UTF8_TEXT_MIN_BUFFER || expected == 0u) {
         return 0;
-    }
-    if (lead <= PSI_VM_TUI_UTF8_LEAD_TWO_MAX) {
-        expected = 1u;
-    } else if (lead <= PSI_VM_TUI_UTF8_LEAD_THREE_MAX) {
-        expected = 2u;
-    } else {
-        expected = 3u;
     }
     out[0] = (char)lead;
     for (i = 1u; i <= expected; i++) {
@@ -4457,6 +4488,34 @@ static int lfn_tui_size(lua_State *L) {
     return 1;
 }
 
+static size_t psi_vm_tui_scan_paste_chunk(size_t start) {
+    size_t cursor = start;
+
+    while (cursor < psi_vm_tui_input_len) {
+        unsigned char b = psi_vm_tui_input_buf[cursor];
+        if ((b >= 0x20u && b <= 0x7eu) || b == '\r' || b == '\n' || b == '\t') {
+            cursor++;
+        } else if (b >= (unsigned char)PSI_VM_TUI_UTF8_LEAD_TWO_MIN) {
+            size_t tail = psi_vm_tui_utf8_tail_len((unsigned int)b);
+            size_t k;
+
+            if (tail == 0u || cursor + 1u + tail > psi_vm_tui_input_len) {
+                break;
+            }
+            for (k = 1u; k <= tail; k++) {
+                if ((((unsigned int)psi_vm_tui_input_buf[cursor + k]) &
+                        PSI_VM_TUI_UTF8_CONTINUATION_MASK) != PSI_VM_TUI_UTF8_CONTINUATION_TAG) {
+                    return cursor;
+                }
+            }
+            cursor += 1u + tail;
+        } else {
+            break;
+        }
+    }
+    return cursor;
+}
+
 static int lfn_tui_poll_key(lua_State *L) {
     lua_Integer timeout_ms;
     int ch;
@@ -4470,6 +4529,26 @@ static int lfn_tui_poll_key(lua_State *L) {
     if (timeout_ms > PSI_VM_TUI_POLL_MAX_MS) {
         timeout_ms = PSI_VM_TUI_POLL_MAX_MS;
     }
+    if (psi_vm_tui_in_paste && !psi_vm_tui_discard_escape_final) {
+        size_t start;
+        size_t cursor;
+
+        if (!psi_vm_tui_fill_input((int)timeout_ms)) {
+            lua_pushnil(L);
+            return 1;
+        }
+        start = psi_vm_tui_input_pos;
+        cursor = psi_vm_tui_scan_paste_chunk(start);
+        if (cursor > start) {
+            psi_vm_tui_input_pos = cursor;
+            lua_newtable(L);
+            lua_pushliteral(L, "text");
+            lua_setfield(L, -2, "key");
+            lua_pushlstring(L, (const char *)(psi_vm_tui_input_buf + start), cursor - start);
+            lua_setfield(L, -2, "text");
+            return 1;
+        }
+    }
     ch = psi_vm_tui_read_byte((int)timeout_ms);
     if (ch < 0) {
         lua_pushnil(L);
@@ -4478,6 +4557,11 @@ static int lfn_tui_poll_key(lua_State *L) {
     if (!psi_vm_tui_normalize_key(ch, (int)timeout_ms, &event)) {
         lua_pushnil(L);
         return 1;
+    }
+    if (strcmp(event.key_name, "paste-start") == 0) {
+        psi_vm_tui_in_paste = 1;
+    } else if (strcmp(event.key_name, "paste-end") == 0) {
+        psi_vm_tui_in_paste = 0;
     }
 
     lua_newtable(L);
@@ -4818,6 +4902,7 @@ static int lfn_tui_external_editor(lua_State *L) {
     }
     free(command);
     psi_vm_tui_reset_render_cache();
+    psi_vm_tui_reset_input_state();
 
     lua_pushinteger(L, status);
     return 1;
@@ -5373,6 +5458,7 @@ void psi_vm_destroy(struct psi_vm *vm) {
         return;
 #if PSI_ENABLE_TUI
     psi_vm_tui_reset_render_cache();
+    psi_vm_tui_reset_input_state();
 #endif
     if (vm->tui_tick_callback_ref != PSI_VM_NOREF) {
         luaL_unref(vm->L, LUA_REGISTRYINDEX, vm->tui_tick_callback_ref);

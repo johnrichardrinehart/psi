@@ -22,6 +22,9 @@ local function valid_suffix(suffix)
 end
 
 local function utf16_length(text)
+  if not text:find("[\128-\255]") then
+    return #text
+  end
   local ok, count = pcall(function()
     local units = 0
     for _, codepoint in utf8.codes(text) do
@@ -34,10 +37,15 @@ end
 
 local function line_count(text)
   local count = 1
-  for _ in text:gmatch("\n") do
+  local pos = 1
+  while true do
+    local nl = text:find("\n", pos, true)
+    if nl == nil then
+      return count
+    end
     count = count + 1
+    pos = nl + 1
   end
-  return count
 end
 
 function M.clear(state)
@@ -70,9 +78,12 @@ end
 function M.compact(state, text)
   text = tostring(text or "")
   local lines = line_count(text)
-  local chars = utf16_length(text)
-  if lines <= MAX_INLINE_LINES and chars <= MAX_INLINE_CHARS then
-    return text, false
+  local chars = nil
+  if lines <= MAX_INLINE_LINES then
+    chars = utf16_length(text)
+    if chars <= MAX_INLINE_CHARS then
+      return text, false
+    end
   end
   local id = (tonumber(state.editor_paste_counter) or 0) + 1
   state.editor_paste_counter = id
