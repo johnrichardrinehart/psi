@@ -435,9 +435,20 @@ end
 -- width/wrapping, including combining marks, ZWJ emoji, and flags.
 function M.next_grapheme_index(text, cursor)
   text = tostring(text or EMPTY)
-  cursor = math.max(0, math.min(#text, tonumber(cursor) or 0))
+  local len = #text
+  cursor = math.max(0, math.min(len, tonumber(cursor) or 0))
+  if cursor >= len then
+    return len
+  end
+  if
+    text:byte(cursor + 1) < 0x80
+    and (cursor == 0 or text:byte(cursor) < 0x80)
+    and (cursor + 1 == len or text:byte(cursor + 2) < 0x80)
+  then
+    return cursor + 1
+  end
   local i = 1
-  while i <= #text do
+  while i <= len do
     local _, _, after = next_cluster(text, i)
     local boundary = after - 1
     if boundary > cursor then
@@ -445,14 +456,25 @@ function M.next_grapheme_index(text, cursor)
     end
     i = after
   end
-  return #text
+  return len
 end
 
 function M.previous_grapheme_index(text, cursor)
   text = tostring(text or EMPTY)
-  cursor = math.max(0, math.min(#text, tonumber(cursor) or 0))
+  local len = #text
+  cursor = math.max(0, math.min(len, tonumber(cursor) or 0))
+  if cursor == 0 then
+    return 0
+  end
+  if
+    text:byte(cursor) < 0x80
+    and (cursor == 1 or text:byte(cursor - 1) < 0x80)
+    and (cursor == len or text:byte(cursor + 1) < 0x80)
+  then
+    return cursor - 1
+  end
   local i = 1
-  while i <= #text do
+  while i <= len do
     local start = i - 1
     local _, _, after = next_cluster(text, i)
     if after - 1 >= cursor then
@@ -460,15 +482,26 @@ function M.previous_grapheme_index(text, cursor)
     end
     i = after
   end
-  return #text
+  return len
 end
 
 function M.grapheme_index_at_or_before(text, cursor)
   text = tostring(text or EMPTY)
-  cursor = math.max(0, math.min(#text, tonumber(cursor) or 0))
+  local len = #text
+  cursor = math.max(0, math.min(len, tonumber(cursor) or 0))
+  if cursor == 0 or cursor == len then
+    return cursor
+  end
+  if
+    text:byte(cursor) < 0x80
+    and text:byte(cursor + 1) < 0x80
+    and (cursor == 1 or text:byte(cursor - 1) < 0x80)
+  then
+    return cursor
+  end
   local boundary = 0
   local i = 1
-  while i <= #text do
+  while i <= len do
     local _, _, after = next_cluster(text, i)
     local next_boundary = after - 1
     if next_boundary > cursor then
@@ -477,7 +510,7 @@ function M.grapheme_index_at_or_before(text, cursor)
     boundary = next_boundary
     i = after
   end
-  return #text
+  return len
 end
 
 local function fallback_visible_width(text)

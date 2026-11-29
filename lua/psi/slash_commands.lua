@@ -1718,6 +1718,18 @@ local ENUM_ARG_COMPLETERS = {
   logout = logout_arg_completions,
 }
 
+local function trailing_nonspace(text)
+  local i = #text
+  while i > 0 do
+    local b = text:byte(i)
+    if b == 32 or (b >= 9 and b <= 13) then
+      break
+    end
+    i = i - 1
+  end
+  return text:sub(i + 1)
+end
+
 function M.input_completions(input, cursor, limit, force)
   if type(input) ~= "string" then
     return nil
@@ -1761,7 +1773,7 @@ function M.input_completions(input, cursor, limit, force)
   if cmd_name then
     local arg = before:sub(#("/" .. cmd_name .. sep) + 1)
     if PATH_ARG_COMMANDS[cmd_name] then
-      local token = unwrap_path_token(arg:match("(%S*)$") or "")
+      local token = unwrap_path_token(trailing_nonspace(arg))
       local items = path_completions(token, limit)
       if type(items) ~= "table" or #items == 0 then
         return nil
@@ -1790,7 +1802,7 @@ function M.input_completions(input, cursor, limit, force)
     }
   end
 
-  local token = unwrap_path_token(before:match("(%S*)$") or "")
+  local token = unwrap_path_token(trailing_nonspace(before))
   local path_like = token:find("/", 1, true) ~= nil
     or token:sub(1, 1) == "."
     or token:sub(1, 2) == "~/"

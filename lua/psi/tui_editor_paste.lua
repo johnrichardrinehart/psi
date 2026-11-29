@@ -84,9 +84,30 @@ function M.compact(state, text)
   return "[paste #" .. id .. " " .. chars .. " chars]", true
 end
 
+local function match_marker_at(valid, text, pos)
+  local first, last, id_text, suffix = text:find("^" .. MARKER_PATTERN, pos)
+  if first == nil then
+    return nil
+  end
+  local id = tonumber(id_text)
+  if id ~= nil and valid[id] ~= nil and valid_suffix(suffix) then
+    return {
+      start = first - 1,
+      finish = last,
+      id = id,
+      suffix = suffix,
+      text = text:sub(first, last),
+    }
+  end
+  return nil
+end
+
 function M.markers(state, text)
-  text = tostring(text or "")
   local valid = registry(state)
+  if next(valid) == nil then
+    return {}
+  end
+  text = tostring(text or "")
   local out = {}
   local pos = 1
   while pos <= #text do
@@ -110,6 +131,9 @@ function M.markers(state, text)
 end
 
 function M.containing(state, text, cursor)
+  if next(registry(state)) == nil then
+    return nil
+  end
   cursor = math.max(0, math.min(#tostring(text or ""), tonumber(cursor) or 0))
   for _, marker in ipairs(M.markers(state, text)) do
     if cursor >= marker.start and cursor < marker.finish then
@@ -120,15 +144,25 @@ function M.containing(state, text, cursor)
 end
 
 function M.starting_at(state, text, cursor)
-  for _, marker in ipairs(M.markers(state, text)) do
-    if marker.start == cursor then
-      return marker
-    end
+  local valid = registry(state)
+  if next(valid) == nil then
+    return nil
   end
-  return nil
+  text = tostring(text or "")
+  if cursor < 0 or text:byte(cursor + 1) ~= 91 then
+    return nil
+  end
+  return match_marker_at(valid, text, cursor + 1)
 end
 
 function M.ending_at(state, text, cursor)
+  if next(registry(state)) == nil then
+    return nil
+  end
+  text = tostring(text or "")
+  if cursor <= 0 or text:byte(cursor) ~= 93 then
+    return nil
+  end
   for _, marker in ipairs(M.markers(state, text)) do
     if marker.finish == cursor then
       return marker
