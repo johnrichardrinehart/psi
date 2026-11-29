@@ -4760,13 +4760,14 @@ end
 local choose_session_tui
 local choose_model_tui
 
-local function apply_selected_model(state, name)
+function chat.apply_selected_model(state, name)
   agent.set_model(name)
   state.opts.model = name
   state.model = agent.model_descriptor(name)
   if state.persist_ui_settings ~= false then
-    agent.remember_model(name, state.model)
+    return agent.remember_model(name, state.model)
   end
+  return true
 end
 
 local function handle_command(state, line, opts)
@@ -4921,9 +4922,9 @@ local function handle_command(state, line, opts)
   end
 
   if action.kind == "set-model" then
-    apply_selected_model(state, action.payload)
+    local saved, err = chat.apply_selected_model(state, action.payload)
     add_entry(state, "info", "model set to " .. tostring(action.payload))
-    set_status(state, "", false)
+    set_status(state, saved and "" or ("Model changed but not saved: " .. tostring(err)), not saved)
     return true
   end
 
@@ -5474,9 +5475,13 @@ local function apply_action(state, action, arg)
     end
     index = arg == "backward" and ((index - 2) % #models + 1) or (index % #models + 1)
     local selected = models[index].id
-    apply_selected_model(state, selected)
+    local saved, err = chat.apply_selected_model(state, selected)
     state.footer_bar_cache = nil
-    set_status(state, "Model: " .. tostring(selected), false)
+    local status = "Model: " .. tostring(selected)
+    if not saved then
+      status = status .. " (not saved: " .. tostring(err) .. ")"
+    end
+    set_status(state, status, not saved)
     state.dirty = true
     return
   end

@@ -286,8 +286,11 @@ local function handle_slash_command(runtime, line)
   if kind == "set-model" then
     opts.model = action.payload
     agent.set_model(action.payload)
-    agent.remember_model(action.payload)
+    local saved, err = agent.remember_model(action.payload)
     print("model set to " .. tostring(opts.model))
+    if not saved then
+      io.stderr:write("model changed but not saved: " .. tostring(err) .. "\n")
+    end
     return true, false
   end
   if kind == "model-picker" then
