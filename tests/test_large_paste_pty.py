@@ -128,7 +128,12 @@ def test_bracketed_paste_overlong_escape_discards_orphan_final(tmp_path: Path, r
 def test_model_picker_paste_keeps_query_on_one_line(tmp_path: Path, request):
     with _psi_pty(tmp_path, request) as master:
         os.write(master, b"/model\r")
-        assert b"Select model" in _drain(master, timeout=5.0)
+        opened = _drain(master, timeout=5.0)
+        if b"Select model" not in opened:
+            # The first Enter can accept the inline slash-command completion.
+            os.write(master, b"\r")
+            opened += _drain(master, timeout=5.0)
+        assert b"Select model" in opened
         os.write(master, b"\x1b[200~xyz\r\n123\tabc\x1b[201~")
         out = _drain(master, timeout=5.0)
 
