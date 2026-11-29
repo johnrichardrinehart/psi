@@ -706,18 +706,13 @@ local function input_wrap_break(state, input, chunk_start, limit, line_end, widt
 end
 
 local function input_next_chunk_end(state, input, chunk_start, line_end, width)
-  local remaining = input:sub(chunk_start + 1, line_end)
-  -- byte_index_for_width returns #remaining exactly when the whole chunk
-  -- fits within `width` cells, so one scan answers both "does it fit" and
-  -- "where does it break".
-  local limit = tui_text.byte_index_for_width(remaining, width)
-  if limit >= #remaining then
+  local limit = tui_text.byte_index_for_width(input, width, chunk_start, line_end)
+  if limit >= line_end then
     return line_end
   end
-  if limit <= 0 then
-    limit = tui_text.next_grapheme_index(remaining, 0)
+  if limit == chunk_start then
+    limit = math.min(line_end, tui_text.next_grapheme_index(input, chunk_start))
   end
-  limit = math.min(line_end, chunk_start + limit)
   local marker = chat.paste.containing(state, input, limit)
   if marker ~= nil then
     if marker.start > chunk_start then

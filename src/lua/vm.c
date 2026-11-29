@@ -2227,17 +2227,28 @@ static int lfn_tui_text_byte_index_for_width(lua_State *L) {
     size_t i;
     const char *text;
     lua_Integer width_arg;
+    lua_Integer start;
+    lua_Integer finish;
     int width;
     int seen;
 
     text = luaL_optlstring(L, 1, "", &len);
     width_arg = luaL_optinteger(L, 2, 0);
+    start = luaL_optinteger(L, 3, 0);
+    finish = luaL_optinteger(L, 4, (lua_Integer)len);
+    if (finish < 0 || (size_t)finish > len) {
+        finish = (lua_Integer)len;
+    }
+    len = (size_t)finish;
+    i = start < 0 ? 0u : (size_t)start;
+    if (i > len) {
+        i = len;
+    }
     width = width_arg < 0 ? 0 : (int)width_arg;
     if (width <= 0) {
-        lua_pushinteger(L, 0);
+        lua_pushinteger(L, (lua_Integer)i);
         return 1;
     }
-    i = 0u;
     seen = 0;
     while (i < len) {
         size_t next_i = i;

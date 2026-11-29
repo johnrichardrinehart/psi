@@ -434,6 +434,34 @@ local function next_cluster(text, i)
   return text:sub(start, i - 1), width, i, cp
 end
 
+-- Cache only the most recently segmented draft, and extend its index lazily.
+-- The ASCII fast paths below don't allocate an index for ordinary typing.
+local indexed_text, indexed_boundaries
+
+local function grapheme_bounds(text, cursor)
+  if indexed_text ~= text then
+    indexed_text = text
+    indexed_boundaries = { 0 }
+  end
+  local bounds = indexed_boundaries
+  local last = bounds[#bounds]
+  while last <= cursor and last < #text do
+    local _, _, after = next_cluster(text, last + 1)
+    last = after - 1
+    bounds[#bounds + 1] = last
+  end
+  local lo, hi = 1, #bounds
+  while lo < hi do
+    local mid = (lo + hi) // 2
+    if bounds[mid] < cursor then
+      lo = mid + 1
+    else
+      hi = mid
+    end
+  end
+  return bounds[lo - 1] or 0, bounds[lo], bounds[lo + 1] or #text
+end
+
 -- Editor cursors are byte offsets so slicing stays cheap, but every movement
 -- must land on a grapheme boundary. Reuse the same cluster segmentation as
 -- width/wrapping, including combining marks, ZWJ emoji, and flags.
@@ -451,16 +479,8 @@ function M.next_grapheme_index(text, cursor)
   then
     return cursor + 1
   end
-  local i = 1
-  while i <= len do
-    local _, _, after = next_cluster(text, i)
-    local boundary = after - 1
-    if boundary > cursor then
-      return boundary
-    end
-    i = after
-  end
-  return len
+  local _, boundary, following = grapheme_bounds(text, cursor)
+  return boundary == cursor and following or boundary
 end
 
 function M.previous_grapheme_index(text, cursor)
@@ -477,16 +497,8 @@ function M.previous_grapheme_index(text, cursor)
   then
     return cursor - 1
   end
-  local i = 1
-  while i <= len do
-    local start = i - 1
-    local _, _, after = next_cluster(text, i)
-    if after - 1 >= cursor then
-      return start
-    end
-    i = after
-  end
-  return len
+  local previous = grapheme_bounds(text, cursor)
+  return previous
 end
 
 function M.grapheme_index_at_or_before(text, cursor)
@@ -503,18 +515,8 @@ function M.grapheme_index_at_or_before(text, cursor)
   then
     return cursor
   end
-  local boundary = 0
-  local i = 1
-  while i <= len do
-    local _, _, after = next_cluster(text, i)
-    local next_boundary = after - 1
-    if next_boundary > cursor then
-      return boundary
-    end
-    boundary = next_boundary
-    i = after
-  end
-  return len
+  local previous, boundary = grapheme_bounds(text, cursor)
+  return boundary == cursor and boundary or previous
 end
 
 local function fallback_visible_width(text)
@@ -578,9 +580,12 @@ local function fallback_byte_index_for_width(text, width)
   return #text
 end
 
-function M.byte_index_for_width(text, width)
+function M.byte_index_for_width(text, width, start, finish)
   if host_byte_index_for_width then
-    return host_byte_index_for_width(text, width)
+    return host_byte_index_for_width(text, width, start, finish)
+  end
+  if start ~= nil then
+    return start + fallback_byte_index_for_width(text:sub(start + 1, finish), width)
   end
   return fallback_byte_index_for_width(text, width)
 end

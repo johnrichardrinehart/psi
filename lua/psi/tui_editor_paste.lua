@@ -145,9 +145,23 @@ function M.containing(state, text, cursor)
   if next(registry(state)) == nil then
     return nil
   end
-  cursor = math.max(0, math.min(#tostring(text or ""), tonumber(cursor) or 0))
-  for _, marker in ipairs(M.markers(state, text)) do
-    if cursor >= marker.start and cursor < marker.finish then
+  text = tostring(text or "")
+  cursor = math.max(0, math.min(#text, tonumber(cursor) or 0))
+  local cache = state.editor_paste_index
+  if cache == nil or cache.text ~= text or cache.revision ~= state.editor_paste_revision then
+    cache =
+      { text = text, revision = state.editor_paste_revision, markers = M.markers(state, text) }
+    state.editor_paste_index = cache
+  end
+  local lo, hi = 1, #cache.markers
+  while lo <= hi do
+    local mid = (lo + hi) // 2
+    local marker = cache.markers[mid]
+    if cursor < marker.start then
+      hi = mid - 1
+    elseif cursor >= marker.finish then
+      lo = mid + 1
+    else
       return marker
     end
   end
@@ -174,12 +188,8 @@ function M.ending_at(state, text, cursor)
   if cursor <= 0 or text:byte(cursor) ~= 93 then
     return nil
   end
-  for _, marker in ipairs(M.markers(state, text)) do
-    if marker.finish == cursor then
-      return marker
-    end
-  end
-  return nil
+  local marker = M.containing(state, text, cursor - 1)
+  return marker and marker.finish == cursor and marker or nil
 end
 
 function M.next_index(state, text, cursor)
