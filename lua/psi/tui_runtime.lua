@@ -4985,6 +4985,9 @@ local function handle_command(state, line, opts)
 
   if action.kind == "resume-picker" then
     local selected = choose_session_tui(session.list_sessions(psi.cwd()))
+    state.reanchor_renderer = true
+    state.force_full_redraw = true
+    state.dirty = true
     if not selected then
       set_status(state, "no session selected", true)
       return true
@@ -6106,19 +6109,6 @@ local function resume_preview_line(info, row, width)
   return ""
 end
 
-local function render_picker_lines(lines, cursor_row, cursor_col, cursor_visible, force_full)
-  if type(psi.tui_render_lines) == "function" then
-    psi.tui_render_lines(lines, cursor_row, cursor_col, cursor_visible, force_full == true, 1)
-    return
-  end
-  psi.tui_clear(force_full == true)
-  for row = 1, #lines do
-    psi.tui_draw_line(row, lines[row])
-  end
-  psi.tui_set_cursor(cursor_row, cursor_col, cursor_visible)
-  psi.tui_refresh()
-end
-
 local function draw_resume_picker(infos, selected, offset, scope, force_full)
   local width, height = current_size()
   local list_start = 3
@@ -6178,7 +6168,7 @@ local function draw_resume_picker(infos, selected, offset, scope, force_full)
     cursor_row = math.min(height, list_start + selected - offset)
   end
 
-  render_picker_lines(lines, cursor_row, 1, false, force_full)
+  chat.render_picker_lines(lines, cursor_row, 1, false, force_full)
 end
 
 -- Open the resume picker. `current_infos` is the cwd-scoped list (may
