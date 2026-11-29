@@ -74,14 +74,7 @@ function M.get(path, default)
   return cur
 end
 
-local function set_path(root, path, value)
-  local parts = {}
-  for part in tostring(path or ""):gmatch("[^.]+") do
-    parts[#parts + 1] = part
-  end
-  if #parts == 0 then
-    return false, "setting path must not be empty"
-  end
+local function set_path(root, parts, value)
   local parent = root
   for i = 1, #parts - 1 do
     local part = parts[i]
@@ -91,6 +84,36 @@ local function set_path(root, path, value)
     parent = parent[part]
   end
   parent[parts[#parts]] = value
+end
+
+local function acquire_global_lock(lock_path)
+  -- Settings can be saved directly from a TUI key handler. Cap retry
+  -- sleeps at 100 ms total, and only retry for contention.
+  for attempt = 1, 11 do
+    local lock, err = psi.file_try_lock(lock_path)
+    if lock or err ~= "busy" then
+      return lock, err
+    end
+    if attempt < 11 then
+      psi.sleep_ms(10)
+    end
+  end
+  return nil, "settings file is busy; try again shortly"
+end
+
+local function write_global(file, parts, value)
+  -- Keep the sidecar in place: the inode of settings.json changes on rename.
+  local lock <close>, lock_err = acquire_global_lock(file .. ".lock")
+  if not lock then
+    return false, lock_err
+  end
+  local global = read_json(file) or {}
+  set_path(global, parts, value)
+  local encoded = psi.json_encode(global) .. "\n"
+  local mode = psi.file_mode(file) or 384 -- 0600
+  if not psi.file_write_atomic(file, encoded, mode) then
+    return false, "failed to write " .. file
+  end
   return true
 end
 
@@ -101,24 +124,24 @@ function M.set_global(path, value)
   if not file then
     return false, "no user configuration directory"
   end
-  local global = read_json(file) or {}
-  local ok, err = set_path(global, path, value)
-  if not ok then
-    return false, err
+  local parts = {}
+  for part in tostring(path or ""):gmatch("[^.]+") do
+    parts[#parts + 1] = part
+  end
+  if #parts == 0 then
+    return false, "setting path must not be empty"
   end
   if not psi.mkdir_parent(file) then
     return false, "failed to create settings directory"
   end
-  local encoded = psi.json_encode(global) .. "\n"
-  local mode = type(psi.file_mode) == "function" and psi.file_mode(file) or nil
-  mode = tonumber(mode) or 384 -- 0600
-  if type(psi.file_write_atomic) == "function" then
-    ok = psi.file_write_atomic(file, encoded, mode)
-  else
-    ok = psi.file_write(file, encoded)
+  -- A failed coroutine may never be explicitly closed. Unwind the lock
+  -- here before rethrowing.
+  local call_ok, ok, err = pcall(write_global, file, parts, value)
+  if not call_ok then
+    error(ok, 0)
   end
   if not ok then
-    return false, "failed to write " .. file
+    return false, err
   end
   M.reload()
   return true
