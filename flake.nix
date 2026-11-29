@@ -140,7 +140,7 @@
             psiHelpers = p.callPackage ./nix/with-plugins.nix { };
             unwrapped = stdenv.mkDerivation (finalAttrs: {
           pname = "psi";
-          version = "0.3.0";
+          version = "0.4.0";
           src = ./.;
 
           nativeBuildInputs = buildTools ++ extraNativeBuildInputs;

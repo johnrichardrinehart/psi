@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-#define PSI_VERSION "0.3.0"
+#define PSI_VERSION "0.4.0"
 
 #ifndef PSI_GIT_COMMIT
 #define PSI_GIT_COMMIT "unknown"
