@@ -6106,7 +6106,20 @@ local function resume_preview_line(info, row, width)
   return ""
 end
 
-local function draw_resume_picker(infos, selected, offset, scope)
+local function render_picker_lines(lines, cursor_row, cursor_col, cursor_visible, force_full)
+  if type(psi.tui_render_lines) == "function" then
+    psi.tui_render_lines(lines, cursor_row, cursor_col, cursor_visible, force_full == true, 1)
+    return
+  end
+  psi.tui_clear(force_full == true)
+  for row = 1, #lines do
+    psi.tui_draw_line(row, lines[row])
+  end
+  psi.tui_set_cursor(cursor_row, cursor_col, cursor_visible)
+  psi.tui_refresh()
+end
+
+local function draw_resume_picker(infos, selected, offset, scope, force_full)
   local width, height = current_size()
   local list_start = 3
   local list_rows = math.max(1, height - 4)
@@ -6124,12 +6137,11 @@ local function draw_resume_picker(infos, selected, offset, scope)
       .. ansi.dim(" | " .. chat.glyphs.radio_off .. " All")
   end
 
-  psi.tui_clear()
-  psi.tui_draw_line(1, ansi.bold(ansi.cyan("Resume session")) .. "  " .. scope_label)
-  psi.tui_draw_line(
-    2,
-    ansi.dim("Enter selects  Esc cancels  Up/Down or Ctrl-P/Ctrl-N moves  Tab toggles scope")
-  )
+  local lines = {
+    ansi.bold(ansi.cyan("Resume session")) .. "  " .. scope_label,
+    ansi.dim("Enter selects  Esc cancels  Up/Down or Ctrl-P/Ctrl-N moves  Tab toggles scope"),
+  }
+  local cursor_row
   if #infos == 0 then
     local hint
     if scope == "all" then
@@ -6137,30 +6149,36 @@ local function draw_resume_picker(infos, selected, offset, scope)
     else
       hint = "  No sessions in current folder. Press Tab to view all."
     end
-    psi.tui_draw_line(list_start, ansi.dim(hint))
-    psi.tui_set_cursor(math.min(height, list_start), 1, false)
-    psi.tui_refresh()
-    return
-  end
-  for row = 0, list_rows - 1 do
-    local info = infos[offset + row]
-    local text = ""
-    if info then
-      local marker = (offset + row == selected) and "> " or "  "
-      text = pad_right(marker .. session.describe_session(info), left_width)
-      if offset + row == selected then
-        text = ansi.bold(ansi.cyan(text))
+    lines[list_start] = ansi.dim(hint)
+    for row = list_start + 1, height do
+      lines[row] = ""
+    end
+    cursor_row = math.min(height, list_start)
+  else
+    for row = 0, list_rows - 1 do
+      local info = infos[offset + row]
+      local text = ""
+      if info then
+        local marker = (offset + row == selected) and "> " or "  "
+        text = pad_right(marker .. session.describe_session(info), left_width)
+        if offset + row == selected then
+          text = ansi.bold(ansi.cyan(text))
+        end
       end
+      if split then
+        text = text
+          .. ansi.dim(chat.glyphs.quote_bar)
+          .. resume_preview_line(selected_info, row, right_width)
+      end
+      lines[list_start + row] = text
     end
-    if split then
-      text = text
-        .. ansi.dim(chat.glyphs.quote_bar)
-        .. resume_preview_line(selected_info, row, right_width)
+    for row = list_start + list_rows, height do
+      lines[row] = ""
     end
-    psi.tui_draw_line(list_start + row, text)
+    cursor_row = math.min(height, list_start + selected - offset)
   end
-  psi.tui_set_cursor(math.min(height, list_start + selected - offset), 1, false)
-  psi.tui_refresh()
+
+  render_picker_lines(lines, cursor_row, 1, false, force_full)
 end
 
 -- Open the resume picker. `current_infos` is the cwd-scoped list (may
@@ -6176,6 +6194,42 @@ choose_session_tui = function(current_infos)
   local offset = 1
   local drawn_width, drawn_height
   local needs_draw = true
+  local force_full = true
+
+  local function apply_resume_event(event, list_rows)
+    local key = event and event.key or nil
+    local infos = scopes[scope] or {}
+    if key == "enter" then
+      if infos[selected] then
+        return true, infos[selected].path
+      end
+      return false
+    elseif key == "escape" or key == "ctrl-d" then
+      return true, nil
+    elseif key == "tab" then
+      if scope == "current" then
+        if scopes.all == nil then
+          scopes.all = session.list_all_sessions() or {}
+        end
+        scope = "all"
+      else
+        scope = "current"
+      end
+      selected = #(scopes[scope] or {}) > 0 and 1 or 0
+      offset = 1
+      return false, nil, true
+    elseif (key == "up" or key == "ctrl-p") and selected > 1 then
+      selected = selected - 1
+    elseif (key == "down" or key == "ctrl-n") and selected < #infos then
+      selected = selected + 1
+    elseif key == "page-up" then
+      selected = math.max(1, selected - list_rows)
+    elseif key == "page-down" then
+      selected = math.min(#infos, selected + list_rows)
+    end
+    return false
+  end
+
   while true do
     local infos = scopes[scope] or {}
     local width, height = current_size()
@@ -6195,42 +6249,29 @@ choose_session_tui = function(current_infos)
         offset = selected - list_rows + 1
       end
     end
-    if needs_draw or width ~= drawn_width or height ~= drawn_height then
-      draw_resume_picker(infos, selected, offset, scope)
+    local resized = width ~= drawn_width or height ~= drawn_height
+    if needs_draw or resized then
+      draw_resume_picker(infos, selected, offset, scope, force_full or resized)
       drawn_width, drawn_height = width, height
       needs_draw = false
+      force_full = false
     end
 
     local event = psi.tui_poll_key(TUI_CONST.resize_poll_interval_ms)
-    local key = event and event.key or nil
-    if key then
-      needs_draw = true
-    end
-    if key == "enter" then
-      if infos[selected] then
-        return infos[selected].path
-      end
-    elseif key == "escape" or key == "ctrl-d" then
-      return nil
-    elseif key == "tab" then
-      if scope == "current" then
-        if scopes.all == nil then
-          scopes.all = session.list_all_sessions() or {}
+    if event ~= nil then
+      local batch = 0
+      while event ~= nil do
+        needs_draw = true
+        local done, result, stop = apply_resume_event(event, list_rows)
+        if done then
+          return result
         end
-        scope = "all"
-      else
-        scope = "current"
+        batch = batch + 1
+        if stop or batch >= 64 then
+          break
+        end
+        event = psi.tui_poll_key(0)
       end
-      selected = #(scopes[scope] or {}) > 0 and 1 or 0
-      offset = 1
-    elseif (key == "up" or key == "ctrl-p") and selected > 1 then
-      selected = selected - 1
-    elseif (key == "down" or key == "ctrl-n") and selected < #infos then
-      selected = selected + 1
-    elseif key == "page-up" then
-      selected = math.max(1, selected - list_rows)
-    elseif key == "page-down" then
-      selected = math.min(#infos, selected + list_rows)
     end
   end
 end
