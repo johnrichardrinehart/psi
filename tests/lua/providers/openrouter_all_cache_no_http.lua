@@ -50,4 +50,34 @@ assert(openrouter_models.model("acme/new-model") ~= nil)
 assert(http_calls == 2)
 assert(has_model(registry.all_models(), "openrouter/acme/new-model"))
 
+local listed = registry.all_models()
+for _, model in ipairs(listed) do
+  if model.id == "openrouter/acme/new-model" then
+    model.id = "changed"
+    model.input[1] = "changed"
+  end
+end
+for _, model in ipairs(registry.all_models()) do
+  assert(model.id ~= "changed")
+  if model.id == "openrouter/acme/new-model" then
+    assert(model.input[1] == "text")
+  end
+end
+
+psi.http_get = function()
+  return 503, ""
+end
+assert(not openrouter_models.refresh())
+assert(has_model(registry.all_models(), "openrouter/acme/new-model"))
+psi.http_get = function()
+  return 200, "{}"
+end
+assert(not openrouter_models.refresh())
+assert(has_model(registry.all_models(), "openrouter/acme/new-model"))
+psi.http_get = function()
+  return 200, '{"data":[]}'
+end
+assert(openrouter_models.refresh())
+assert(not has_model(registry.all_models(), "openrouter/acme/new-model"))
+
 return "ok"

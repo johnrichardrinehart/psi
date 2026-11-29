@@ -146,7 +146,7 @@ function M.all_models()
     all_models_cache_or = openrouter_all
   end
 
-  return table.move(all_models_cache, 1, #all_models_cache, 1, {})
+  return copy_table(all_models_cache)
 end
 
 local function env(name, fallback)

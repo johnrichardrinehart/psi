@@ -125,7 +125,7 @@ local function refresh()
     return false
   end
   local payload = decode_json(body)
-  if type(payload) ~= "table" then
+  if type(payload) ~= "table" or type(payload.data) ~= "table" then
     return false
   end
   cache = normalize_payload(payload)
@@ -159,6 +159,11 @@ function M.all()
     refresh()
   end
   return cache or {}
+end
+
+function M.refresh()
+  load_cache()
+  return refresh()
 end
 
 function M.cache_path()

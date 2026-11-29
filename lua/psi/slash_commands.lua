@@ -1209,8 +1209,8 @@ local BUILTIN_COMMANDS = {
   },
   {
     name = "model",
-    argument_hint = "<spec>",
-    description = "Switch model mid-session",
+    argument_hint = "[<spec>|--refresh]",
+    description = "Switch model or refresh the OpenRouter catalog",
   },
   {
     name = "set",
@@ -1940,6 +1940,14 @@ function M.handle(line)
     local spec = arg_after(line, "/model")
     if spec == "" then
       return records.new_command_action("model-picker", nil)
+    end
+    if spec == "--refresh" then
+      local refreshed = require("psi.providers.openrouter_models").refresh()
+      return records.new_command_action(
+        "print",
+        refreshed and "OpenRouter model catalog refreshed"
+          or "Could not refresh the OpenRouter model catalog; keeping cached models"
+      )
     end
     return records.new_command_action("set-model", spec)
   end
