@@ -161,6 +161,19 @@ function chat.resolve_mode(opts)
   return chat.FRAME
 end
 
+function chat.render_picker_lines(lines, cursor_row, cursor_col, cursor_visible, force_full)
+  if type(psi.tui_render_lines) == "function" then
+    psi.tui_render_lines(lines, cursor_row, cursor_col, cursor_visible, force_full == true, 1)
+    return
+  end
+  psi.tui_clear(force_full == true)
+  for row = 1, #lines do
+    psi.tui_draw_line(row, lines[row])
+  end
+  psi.tui_set_cursor(cursor_row, cursor_col, cursor_visible)
+  psi.tui_refresh()
+end
+
 function chat.set_alt_screen(enter)
   if type(psi.tui_write) == "function" then
     if enter then
@@ -5435,7 +5448,9 @@ local function apply_action(state, action, arg)
       local authed = provider_auth[provider]
       if authed == nil then
         authed = registry.provider_has_auth(provider)
-        provider_auth[provider] = authed
+        if provider ~= nil then
+          provider_auth[provider] = authed
+        end
       end
       if model.id == current or authed then
         models[#models + 1] = model
@@ -5897,19 +5912,6 @@ local function pad_right(text, width)
   return text .. string.rep(" ", math.max(0, width - tui_text.visible_width(text)))
 end
 
-local function render_picker_lines(lines, cursor_row, cursor_col, cursor_visible, force_full)
-  if type(psi.tui_render_lines) == "function" then
-    psi.tui_render_lines(lines, cursor_row, cursor_col, cursor_visible, force_full == true, 1)
-    return
-  end
-  psi.tui_clear(force_full == true)
-  for row = 1, #lines do
-    psi.tui_draw_line(row, lines[row])
-  end
-  psi.tui_set_cursor(cursor_row, cursor_col, cursor_visible)
-  psi.tui_refresh()
-end
-
 local function draw_model_picker(models, selected, offset, query, force_full, list_rows)
   local width, height = current_size()
   local list_start = 4
@@ -5948,7 +5950,7 @@ local function draw_model_picker(models, selected, offset, query, force_full, li
       end
     end
   end
-  render_picker_lines(lines, 2, cursor_col, true, force_full)
+  chat.render_picker_lines(lines, 2, cursor_col, true, force_full)
 end
 
 choose_model_tui = function(current_model)

@@ -16,10 +16,12 @@ local registry = require("psi.api_registry")
 local orig_has_auth = registry.provider_has_auth
 local auth_calls = {}
 registry.provider_has_auth = function(provider)
-  auth_calls[provider] = (auth_calls[provider] or 0) + 1
+  local name = provider or "<none>"
+  auth_calls[name] = (auth_calls[name] or 0) + 1
   return orig_has_auth(provider)
 end
 
+assert(registry.register_model("test-providerless-model", {}))
 tui_runtime._debug_edit_keys("", 0, { { key = "ctrl-p" } }, false, {})
 registry.provider_has_auth = orig_has_auth
 
