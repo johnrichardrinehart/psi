@@ -137,7 +137,8 @@
           let
             isCross = stdenv.buildPlatform != stdenv.hostPlatform;
             hostCC = "${pkgs.stdenv.cc}/bin/cc";
-          in stdenv.mkDerivation (finalAttrs: {
+            psiHelpers = p.callPackage ./nix/with-plugins.nix { };
+            unwrapped = stdenv.mkDerivation (finalAttrs: {
           pname = "psi";
           version = "0.3.0";
           src = ./.;
@@ -181,9 +182,64 @@
           passthru = lib.optionalAttrs
             (stdenv.buildPlatform.canExecute stdenv.hostPlatform)
             {
-              tests.version = pkgs.runCommand "${finalAttrs.pname}-version" { } ''
-                ${finalAttrs.finalPackage}/bin/psi --version > $out
-              '';
+              tests = let
+                pkgPlugin = pkgs.runCommand "psi-test-pkg-plugin" { } ''
+                  mkdir -p "$out/share/psi/extensions/pkg_helper"
+                  cat > "$out/share/psi/extensions/pkg_helper/msg.lua" <<'EOF'
+                  return { greeting = "from-pkg-helper" }
+                  EOF
+                  cat > "$out/share/psi/extensions/pkg_plugin.lua" <<'EOF'
+                  local src = debug.getinfo(1, "S").source:match("^@(.*)$")
+                  local dir = src:match("^(.*)/[^/]+$")
+                  return function(psi)
+                    local msg = dofile(dir .. "/pkg_helper/msg.lua")
+                    psi._test_pkg_plugin = msg.greeting
+                  end
+                  EOF
+                '';
+                filePlugin = pkgs.writeText "file_plugin.lua" ''
+                  return function(psi)
+                    psi._test_file_plugin = "from-file"
+                  end
+                '';
+                wrapped = ((psiHelpers.addWithPlugins finalAttrs.finalPackage).withPlugins [
+                  pkgPlugin
+                ]).withPlugins [ filePlugin ];
+                wrappedWithEnv = wrapped.withModules [
+                  { extraEnv.PSI_TEST_MARKER = "module-env-ok"; }
+                ];
+              in {
+                version = pkgs.runCommand "${finalAttrs.pname}-version" { } ''
+                  ${finalAttrs.finalPackage}/bin/psi --version > $out
+                '';
+                with-plugins = pkgs.runCommand "${finalAttrs.pname}-with-plugins-test" { } ''
+                  set -euo pipefail
+                  tmp="$(mktemp -d)"
+                  trap 'rm -rf "$tmp"' EXIT
+                  export HOME="$tmp/home"
+                  export XDG_CONFIG_HOME="$tmp/config"
+                  export XDG_STATE_HOME="$tmp/state"
+                  export XDG_CACHE_HOME="$tmp/cache"
+                  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$tmp/user-ext"
+
+                  cat > "$tmp/user-ext/user_plugin.lua" <<'EOF'
+                  return function(psi)
+                    psi._test_user_plugin = "from-user"
+                  end
+                  EOF
+
+                  out1="$(${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(os.getenv("PSI_TEST_MARKER")) }, "|")')"
+                  test "$out1" = "from-pkg-helper|from-file|module-env-ok"
+
+                  out2="$(PSI_EXTENSIONS_DIR="$tmp/user-ext" ${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(psi._test_user_plugin) }, "|")')"
+                  test "$out2" = "from-pkg-helper|from-file|from-user"
+
+                  out3="$(${wrappedWithEnv}/bin/psi --no-extensions --eval 'return tostring(psi._test_pkg_plugin) .. "|" .. tostring(psi._test_file_plugin)')"
+                  test "$out3" = "nil|nil"
+
+                  printf '%s\n%s\n%s\n' "$out1" "$out2" "$out3" > "$out"
+                '';
+              };
             };
 
           postFixup = lib.optionalString static ''
@@ -193,6 +249,7 @@
 
           meta = psiMeta // extraMeta;
         });
+          in psiHelpers.addWithPlugins unwrapped;
 
         # ---- cosmocc helper ---------------------------------------------
 
@@ -624,5 +681,22 @@
             shellHook = devShellHook;
           };
         };
-      });
+      }) // {
+        lib = {
+          evalPsi =
+            {
+              pkgs,
+              package ? self.packages.${pkgs.stdenv.hostPlatform.system}.default,
+              modules ? [ ],
+            }:
+            (pkgs.callPackage ./nix/with-plugins.nix { }).evalPsi {
+              inherit package modules;
+            };
+          wrapPsi =
+            args:
+            (self.lib.evalPsi args).config.wrapper;
+        };
+        nixosModules.default = import ./nix/modules/nixos.nix { inherit self; };
+        homeManagerModules.default = import ./nix/modules/home-manager.nix { inherit self; };
+      };
 }

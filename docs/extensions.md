@@ -519,6 +519,39 @@ end)
 
 ---
 
+## Nix packaging
+
+The Nix flake exposes `withPlugins`, `withModules`, `lib.evalPsi`,
+`lib.wrapPsi`, `nixosModules.default`, and `homeManagerModules.default`.
+
+Wrap `psi` with one or more plugin packages, extension directories, or single
+`.lua` files:
+
+```nix
+psi.withPlugins [
+  myPluginPackage
+  ./local_extension.lua
+]
+```
+
+Each plugin package can install its entry files under `share/psi/extensions/`.
+Repeated `withPlugins` and `withModules` calls compose without double wrapping.
+
+The wrapper uses `makeBinaryWrapper` and appends the merged extensions directory
+to `PSI_EXTENSIONS_DIR`. User-specified `PSI_EXTENSIONS_DIR` entries continue to
+load, and `--no-extensions` continues to disable discovery.
+
+For NixOS or Home Manager:
+
+```nix
+programs.psi = {
+  enable = true;
+  plugins = [ myPluginPackage ];
+};
+```
+
+---
+
 ## Non-goals
 
 Unsupported:
