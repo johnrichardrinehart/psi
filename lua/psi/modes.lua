@@ -285,6 +285,8 @@ local function handle_slash_command(runtime, line)
   end
   if kind == "set-model" then
     opts.model = action.payload
+    agent.set_model(action.payload)
+    agent.remember_model(action.payload)
     print("model set to " .. tostring(opts.model))
     return true, false
   end

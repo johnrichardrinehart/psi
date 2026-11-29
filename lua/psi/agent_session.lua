@@ -100,6 +100,19 @@ function M.set_model(name)
   end
 end
 
+function M.remember_model(name, descriptor)
+  local has_name = type(name) == "string" and name ~= ""
+  local desc = descriptor or (has_name and providers.resolve_descriptor(name) or nil)
+  local ref = type(desc) == "table" and desc.ref or nil
+  if type(ref) ~= "string" or ref == "" then
+    ref = has_name and name or nil
+  end
+  if not ref then
+    return false, "model name is required"
+  end
+  return settings.set_global("defaults.model", ref)
+end
+
 function M.current_model(fallback)
   if override_model ~= nil then
     return override_model

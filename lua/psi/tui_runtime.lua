@@ -4760,6 +4760,15 @@ end
 local choose_session_tui
 local choose_model_tui
 
+local function apply_selected_model(state, name)
+  agent.set_model(name)
+  state.opts.model = name
+  state.model = agent.model_descriptor(name)
+  if state.persist_ui_settings ~= false then
+    agent.remember_model(name, state.model)
+  end
+end
+
 local function handle_command(state, line, opts)
   opts = type(opts) == "table" and opts or {}
   if line == "/quit" or line == "/q" or line == ":quit" or line == ":q" then
@@ -4912,9 +4921,7 @@ local function handle_command(state, line, opts)
   end
 
   if action.kind == "set-model" then
-    agent.set_model(action.payload)
-    state.opts.model = action.payload
-    state.model = agent.model_descriptor(action.payload)
+    apply_selected_model(state, action.payload)
     add_entry(state, "info", "model set to " .. tostring(action.payload))
     set_status(state, "", false)
     return true
@@ -5467,9 +5474,7 @@ local function apply_action(state, action, arg)
     end
     index = arg == "backward" and ((index - 2) % #models + 1) or (index % #models + 1)
     local selected = models[index].id
-    agent.set_model(selected)
-    state.opts.model = selected
-    state.model = agent.model_descriptor(selected)
+    apply_selected_model(state, selected)
     state.footer_bar_cache = nil
     set_status(state, "Model: " .. tostring(selected), false)
     state.dirty = true
