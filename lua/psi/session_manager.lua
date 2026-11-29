@@ -711,6 +711,30 @@ local function add_preview_line(preview, role, text)
   preview[#preview + 1] = line
 end
 
+local BYTE_LBRACE = 123
+local BYTE_RBRACE = 125
+local LARGE_LINE_BYTES = 1024
+local TS_VALUE_OFFSET = #',"timestamp":"' - 1
+
+local function fast_scan_large_line(line)
+  if
+    #line <= LARGE_LINE_BYTES
+    or line:byte(1) ~= BYTE_LBRACE
+    or line:byte(-1) ~= BYTE_RBRACE
+    or line:find('"session_info"', 1, true)
+    or line:find('"type":"custom"', 1, true)
+  then
+    return false, false, nil
+  end
+  local is_message = line:find('{"type":"message"', 1, true) ~= nil
+    or line:find(',"type":"message"', 1, true) ~= nil
+    or line:find('[{,]%s*"type"%s*:%s*"message"') ~= nil
+  local ts_pos = line:find('{"timestamp":"', 1, true) or line:find(',"timestamp":"', 1, true)
+  local ts = ts_pos and line:match('^"([^"]+)"', ts_pos + TS_VALUE_OFFSET)
+    or line:match('[{,]%s*"timestamp"%s*:%s*"([^"]+)"')
+  return true, is_message, ts
+end
+
 local function build_session_info(path)
   local f <close> = io.open(path, "r")
   if not f then
@@ -725,28 +749,41 @@ local function build_session_info(path)
   local name = nil
 
   for line in f:lines() do
-    local parsed = prelude.safe_json_decode(line, nil)
-    if type(parsed) == "table" then
-      if not header then
-        if parsed.type ~= "session" then
-          return nil
-        end
-        header = parsed
-        modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
-      elseif parsed.type == "message" then
+    local handled, is_message, ts
+    if header and first_message and #preview >= 6 then
+      handled, is_message, ts = fast_scan_large_line(line)
+    end
+    if handled then
+      if is_message then
         message_count = message_count + 1
-        modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
-        local text = entry_text(parsed)
-        if text and text ~= "" and not first_message and parsed.message.role == "user" then
-          first_message = text
+      end
+      if ts then
+        modified_key = math.max(modified_key, parse_time_key(ts))
+      end
+    else
+      local parsed = prelude.safe_json_decode(line, nil)
+      if type(parsed) == "table" then
+        if not header then
+          if parsed.type ~= "session" then
+            return nil
+          end
+          header = parsed
+          modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
+        elseif parsed.type == "message" then
+          message_count = message_count + 1
+          modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
+          local text = entry_text(parsed)
+          if text and text ~= "" and not first_message and parsed.message.role == "user" then
+            first_message = text
+          end
+          if text and text ~= "" then
+            add_preview_line(preview, parsed.message.role, text)
+          end
+        elseif parsed.type == "session_info" and type(parsed.name) == "string" then
+          name = prelude.trim(parsed.name)
+        else
+          modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
         end
-        if text and text ~= "" then
-          add_preview_line(preview, parsed.message.role, text)
-        end
-      elseif parsed.type == "session_info" and type(parsed.name) == "string" then
-        name = prelude.trim(parsed.name)
-      else
-        modified_key = math.max(modified_key, parse_time_key(parsed.timestamp))
       end
     end
   end
