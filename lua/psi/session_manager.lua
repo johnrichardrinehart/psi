@@ -711,29 +711,7 @@ local function add_preview_line(preview, role, text)
   preview[#preview + 1] = line
 end
 
-local BYTE_LBRACE = 123
-local BYTE_RBRACE = 125
 local LARGE_LINE_BYTES = 1024
-local TS_VALUE_OFFSET = #',"timestamp":"' - 1
-
-local function fast_scan_large_line(line)
-  if
-    #line <= LARGE_LINE_BYTES
-    or line:byte(1) ~= BYTE_LBRACE
-    or line:byte(-1) ~= BYTE_RBRACE
-    or line:find('"session_info"', 1, true)
-    or line:find('"type":"custom"', 1, true)
-  then
-    return false, false, nil
-  end
-  local is_message = line:find('{"type":"message"', 1, true) ~= nil
-    or line:find(',"type":"message"', 1, true) ~= nil
-    or line:find('[{,]%s*"type"%s*:%s*"message"') ~= nil
-  local ts_pos = line:find('{"timestamp":"', 1, true) or line:find(',"timestamp":"', 1, true)
-  local ts = ts_pos and line:match('^"([^"]+)"', ts_pos + TS_VALUE_OFFSET)
-    or line:match('[{,]%s*"timestamp"%s*:%s*"([^"]+)"')
-  return true, is_message, ts
-end
 
 local function build_session_info(path)
   local f <close> = io.open(path, "r")
@@ -749,12 +727,12 @@ local function build_session_info(path)
   local name = nil
 
   for line in f:lines() do
-    local handled, is_message, ts
-    if header and first_message and #preview >= 6 then
-      handled, is_message, ts = fast_scan_large_line(line)
+    local indexed, entry_type, ts
+    if header and first_message and #preview >= 6 and #line > LARGE_LINE_BYTES then
+      indexed, entry_type, ts = psi._json_session_index(line)
     end
-    if handled then
-      if is_message then
+    if indexed and entry_type ~= "session_info" then
+      if entry_type == "message" then
         message_count = message_count + 1
       end
       if ts then

@@ -3793,6 +3793,32 @@ static int lfn_json_decode(lua_State *L) {
     return 1;
 }
 
+/* Project session listing metadata without materializing the JSON payload in Lua. */
+static int lfn_json_session_index(lua_State *L) {
+    const char *text = luaL_checkstring(L, 1);
+    cJSON *value = cJSON_Parse(text);
+    const cJSON *item;
+    const char *type = NULL;
+    const char *timestamp = NULL;
+
+    if (!cJSON_IsObject(value)) {
+        cJSON_Delete(value);
+        return 0;
+    }
+    for (item = value->child; item != NULL; item = item->next) {
+        if (item->string != NULL && strcmp(item->string, "type") == 0) {
+            type = cJSON_IsString(item) ? item->valuestring : NULL;
+        } else if (item->string != NULL && strcmp(item->string, "timestamp") == 0) {
+            timestamp = cJSON_IsString(item) ? item->valuestring : NULL;
+        }
+    }
+    lua_pushboolean(L, 1);
+    lua_pushstring(L, type);
+    lua_pushstring(L, timestamp);
+    cJSON_Delete(value);
+    return 3;
+}
+
 typedef int (*psi_session_set_fn)(struct psi_session *, const char *);
 
 static int psi_vm_session_set(lua_State *L, psi_session_set_fn fn) {
@@ -5124,6 +5150,7 @@ static void psi_vm_register_psi(lua_State *L) {
     PSI_REG_DOC("json_encode", lfn_json_encode,
         "Encode a Lua value as JSON. Tables with string keys become objects; numeric become "
         "arrays.");
+    PSI_REG("_json_session_index", lfn_json_session_index);
     PSI_REG_DOC("json_decode", lfn_json_decode,
         "Decode JSON. Optional true preserves null as psi.json_null and object order. Invalid JSON "
         "raises an error.");

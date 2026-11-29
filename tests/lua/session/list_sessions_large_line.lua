@@ -66,6 +66,11 @@ lines[#lines + 1] = psi.json_encode({
   name = "Large Session Name",
 })
 
+-- The nested fields precede the real metadata and must not be used.
+lines[#lines + 1] = '{"replacement":{"type":"message","timestamp":"2099-01-01T00:00:00.000Z","pad":"'
+  .. string.rep("x", 2048)
+  .. '"},"type":"context_edit","timestamp":"2026-11-29T10:05:46.000Z"}'
+
 -- Truncated trailing line (>1024 B, missing closing brace) must be ignored.
 lines[#lines + 1] = '{"type":"message","timestamp":"2099-02-02T00:00:00.000Z","pad":"'
   .. string.rep("z", 2048)
@@ -79,8 +84,8 @@ assert(info.message_count == 7, "expected 7 messages, got " .. tostring(info.mes
 assert(info.name == "Large Session Name", "expected session name, got " .. tostring(info.name))
 assert(#info.preview == 6, "expected 6 preview lines, got " .. tostring(#info.preview))
 assert(
-  info.modified_key == 20261129100545,
-  "expected modified_key 20261129100545, got " .. tostring(info.modified_key)
+  info.modified_key == 20261129100546,
+  "expected modified_key 20261129100546, got " .. tostring(info.modified_key)
 )
 
 return "ok"
