@@ -12,20 +12,20 @@ let
     }:
     let
       base = package.unwrapped or package;
+      appliedModules = (package.psiWrapperModules or [ ]) ++ modules;
       baseModule = {
         package = lib.mkDefault base;
       };
     in
     lib.evalModules {
       specialArgs = {
-        inherit pkgs evalPsi;
-        appliedModules = modules;
+        inherit pkgs evalPsi appliedModules;
       };
       modules = [
         module
         baseModule
       ]
-      ++ modules;
+      ++ appliedModules;
     };
 
   wrapPsi = args: (evalPsi args).config.wrapper;

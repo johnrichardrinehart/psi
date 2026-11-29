@@ -61,7 +61,11 @@ let
         }
 
         ${lib.concatMapStringsSep "\n" (
-          plugin: "add_plugin ${lib.escapeShellArg (toString plugin)}"
+          plugin:
+          let
+            source = if builtins.isPath plugin then builtins.path { path = plugin; } else plugin;
+          in
+          "add_plugin ${lib.escapeShellArg "${source}"}"
         ) uniquePlugins}
       ''
     else
@@ -105,6 +109,7 @@ let
 
   sharedPassthru = (base.passthru or { }) // {
     unwrapped = base;
+    psiWrapperModules = appliedModules;
     inherit config;
     inherit (config)
       plugins

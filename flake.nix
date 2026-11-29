@@ -197,17 +197,13 @@
                   end
                   EOF
                 '';
-                filePlugin = pkgs.writeText "file_plugin.lua" ''
-                  return function(psi)
-                    psi._test_file_plugin = "from-file"
-                  end
-                '';
                 wrapped = ((psiHelpers.addWithPlugins finalAttrs.finalPackage).withPlugins [
                   pkgPlugin
-                ]).withPlugins [ filePlugin ];
-                wrappedWithEnv = wrapped.withModules [
-                  { extraEnv.PSI_TEST_MARKER = "module-env-ok"; }
-                ];
+                ]).withPlugins [ ./nix/test-plugin.lua ];
+                wrappedWithEnv = psiHelpers.wrapPsi {
+                  package = wrapped;
+                  modules = [ { extraEnv.PSI_TEST_MARKER = "module-env-ok"; } ];
+                };
               in {
                 version = pkgs.runCommand "${finalAttrs.pname}-version" { } ''
                   ${finalAttrs.finalPackage}/bin/psi --version > $out
