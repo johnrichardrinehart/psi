@@ -123,3 +123,13 @@ def test_bracketed_paste_overlong_escape_discards_orphan_final(tmp_path: Path, r
 
     assert b"beforeafter" in out, "expected orphan final byte '~' to be discarded"
     assert b"before~after" not in out, "orphan final byte '~' leaked into paste"
+
+
+def test_model_picker_paste_keeps_query_on_one_line(tmp_path: Path, request):
+    with _psi_pty(tmp_path, request) as master:
+        os.write(master, b"/model\r")
+        assert b"Select model" in _drain(master, timeout=5.0)
+        os.write(master, b"\x1b[200~xyz\r\n123\tabc\x1b[201~")
+        out = _drain(master, timeout=5.0)
+
+    assert b"xyz123    abc" in out, "expected a single-line model query"

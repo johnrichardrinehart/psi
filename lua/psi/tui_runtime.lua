@@ -6024,7 +6024,11 @@ choose_model_tui = function(current_model)
       return false
     end
     if key == "text" and type(event.text) == "string" then
-      query = query .. event.text
+      local text = event.text
+      if text:find("[\r\n\t]") then
+        text = text:gsub("[\r\n]", ""):gsub("\t", "    ")
+      end
+      query = query .. text
       query_dirty = true
       return false
     elseif key == "backspace" then
