@@ -5429,8 +5429,15 @@ local function apply_action(state, action, arg)
     local registry = require("psi.api_registry")
     local current = state.model and state.model.ref or state.opts.model
     local models = {}
+    local provider_auth = {}
     for _, model in ipairs(registry.all_models()) do
-      if model.id == current or registry.provider_has_auth(model.provider) then
+      local provider = model.provider
+      local authed = provider_auth[provider]
+      if authed == nil then
+        authed = registry.provider_has_auth(provider)
+        provider_auth[provider] = authed
+      end
+      if model.id == current or authed then
         models[#models + 1] = model
       end
     end
@@ -5890,29 +5897,34 @@ local function pad_right(text, width)
   return text .. string.rep(" ", math.max(0, width - tui_text.visible_width(text)))
 end
 
-local function model_matches(model, query)
-  if query == "" then
-    return true
+local function render_picker_lines(lines, cursor_row, cursor_col, cursor_visible, force_full)
+  if type(psi.tui_render_lines) == "function" then
+    psi.tui_render_lines(lines, cursor_row, cursor_col, cursor_visible, force_full == true, 1)
+    return
   end
-  local haystack = (tostring(model.id or "") .. " " .. tostring(model.name or "")):lower()
-  for word in query:lower():gmatch("%S+") do
-    if not haystack:find(word, 1, true) then
-      return false
-    end
+  psi.tui_clear(force_full == true)
+  for row = 1, #lines do
+    psi.tui_draw_line(row, lines[row])
   end
-  return true
+  psi.tui_set_cursor(cursor_row, cursor_col, cursor_visible)
+  psi.tui_refresh()
 end
 
-local function draw_model_picker(models, selected, offset, query)
+local function draw_model_picker(models, selected, offset, query, force_full, list_rows)
   local width, height = current_size()
   local list_start = 4
-  local list_rows = math.max(1, height - list_start)
-  psi.tui_clear()
-  psi.tui_draw_line(1, ansi.bold(ansi.cyan("Select model")))
-  psi.tui_draw_line(2, ansi.dim("Search: ") .. query)
-  psi.tui_draw_line(3, ansi.dim("Enter selects  Esc cancels  Up/Down moves  Backspace edits"))
+  list_rows = list_rows or math.max(1, height - list_start + 1)
+  local cursor_col = math.min(width, 9 + tui_text.visible_width(query))
+  local lines = {
+    ansi.bold(ansi.cyan("Select model")),
+    ansi.dim("Search: ") .. query,
+    ansi.dim("Enter selects  Esc cancels  Up/Down moves  Backspace edits"),
+  }
   if #models == 0 then
-    psi.tui_draw_line(list_start, ansi.dim("  No matching models"))
+    lines[list_start] = ansi.dim("  No matching models")
+    for row = list_start + 1, height do
+      lines[row] = ""
+    end
   else
     for row = 0, list_rows - 1 do
       local model = models[offset + row]
@@ -5930,17 +5942,23 @@ local function draw_model_picker(models, selected, offset, query)
         else
           label = ansi.dim(label)
         end
-        psi.tui_draw_line(list_start + row, label)
+        lines[list_start + row] = label
+      else
+        lines[list_start + row] = ""
       end
     end
   end
-  psi.tui_set_cursor(2, math.min(width, 9 + tui_text.visible_width(query)), true)
-  psi.tui_refresh()
+  render_picker_lines(lines, 2, cursor_col, true, force_full)
 end
 
 choose_model_tui = function(current_model)
   local registry = require("psi.api_registry")
   local all = registry.all_models()
+  local search_keys = {}
+  for i = 1, #all do
+    local model = all[i]
+    search_keys[i] = (tostring(model.id or "") .. " " .. tostring(model.name or "")):lower()
+  end
   local query = ""
   local models = all
   local selected = 1
@@ -5953,9 +5971,83 @@ choose_model_tui = function(current_model)
   end
   local drawn_width, drawn_height
   local needs_draw = true
+  local force_full = true
+
+  local function refilter()
+    if query == "" then
+      models = all
+    else
+      local words = {}
+      for word in query:lower():gmatch("%S+") do
+        words[#words + 1] = word
+      end
+      models = {}
+      for i = 1, #all do
+        local haystack = search_keys[i]
+        local matched = true
+        for j = 1, #words do
+          if not haystack:find(words[j], 1, true) then
+            matched = false
+            break
+          end
+        end
+        if matched then
+          models[#models + 1] = all[i]
+        end
+      end
+    end
+    selected = #models > 0 and 1 or 0
+    offset = 1
+  end
+
+  local query_dirty = false
+
+  local function flush_filter()
+    if query_dirty then
+      refilter()
+      query_dirty = false
+    end
+  end
+
+  local function apply_picker_event(event, list_rows)
+    local key = event and event.key or nil
+    if key == nil then
+      return false
+    end
+    if key == "text" and type(event.text) == "string" then
+      query = query .. event.text
+      query_dirty = true
+      return false
+    elseif key == "backspace" then
+      query = query:sub(1, tui_text.previous_grapheme_index(query, #query))
+      query_dirty = true
+      return false
+    elseif key == "ctrl-u" then
+      query = ""
+      query_dirty = true
+      return false
+    elseif key == "escape" or key == "ctrl-d" then
+      return true, nil
+    end
+
+    flush_filter()
+    if key == "enter" then
+      return true, models[selected] and models[selected].id or nil
+    elseif (key == "up" or key == "ctrl-p") and selected > 1 then
+      selected = selected - 1
+    elseif (key == "down" or key == "ctrl-n") and selected < #models then
+      selected = selected + 1
+    elseif key == "page-up" then
+      selected = math.max(1, selected - list_rows)
+    elseif key == "page-down" then
+      selected = math.min(#models, selected + list_rows)
+    end
+    return false
+  end
+
   while true do
     local width, height = current_size()
-    local list_rows = math.max(1, height - 4)
+    local list_rows = math.max(1, height - 3)
     if #models == 0 then
       selected = 0
       offset = 1
@@ -5967,44 +6059,29 @@ choose_model_tui = function(current_model)
         offset = selected - list_rows + 1
       end
     end
-    if needs_draw or width ~= drawn_width or height ~= drawn_height then
-      draw_model_picker(models, selected, offset, query)
+    local resized = width ~= drawn_width or height ~= drawn_height
+    if needs_draw or resized then
+      draw_model_picker(models, selected, offset, query, force_full or resized, list_rows)
       drawn_width, drawn_height = width, height
       needs_draw = false
+      force_full = false
     end
     local event = psi.tui_poll_key(TUI_CONST.resize_poll_interval_ms)
-    local key = event and event.key or nil
-    if key ~= nil then
-      needs_draw = true
-    end
-    if key == "enter" then
-      return models[selected] and models[selected].id or nil
-    elseif key == "escape" or key == "ctrl-d" then
-      return nil
-    elseif key == "text" and type(event.text) == "string" then
-      query = query .. event.text
-    elseif key == "backspace" then
-      query = query:sub(1, tui_text.previous_grapheme_index(query, #query))
-    elseif key == "ctrl-u" then
-      query = ""
-    elseif (key == "up" or key == "ctrl-p") and selected > 1 then
-      selected = selected - 1
-    elseif (key == "down" or key == "ctrl-n") and selected < #models then
-      selected = selected + 1
-    elseif key == "page-up" then
-      selected = math.max(1, selected - list_rows)
-    elseif key == "page-down" then
-      selected = math.min(#models, selected + list_rows)
-    end
-    if key == "text" or key == "backspace" or key == "ctrl-u" then
-      models = {}
-      for _, model in ipairs(all) do
-        if model_matches(model, query) then
-          models[#models + 1] = model
+    if event ~= nil then
+      local batch = 0
+      while event ~= nil do
+        needs_draw = true
+        local done, result = apply_picker_event(event, list_rows)
+        if done then
+          return result
         end
+        batch = batch + 1
+        if batch >= 64 then
+          break
+        end
+        event = psi.tui_poll_key(0)
       end
-      selected = #models > 0 and 1 or 0
-      offset = 1
+      flush_filter()
     end
   end
 end
@@ -6257,11 +6334,70 @@ function M.run(opts)
     end)
     redraw(state)
 
+    local stop_batch = {
+      enter = true,
+      escape = true,
+      ["ctrl-c"] = true,
+      ["ctrl-d"] = true,
+      ["ctrl-l"] = true,
+      tab = true,
+    }
+    local function can_coalesce_text(event)
+      return event.key == "text"
+        and type(event.text) == "string"
+        and state.paste_chunks == nil
+        and state.editor_mode == "insert"
+        and not state.history_search_active
+        and not state.clipboard_reading
+        and not state.busy
+        and not (state.ui and state.ui.focused)
+    end
+
+    local pending_event = nil
     while state.running do
-      local event = psi.tui_poll_key(TUI_CONST.resize_poll_interval_ms)
+      local event = pending_event or psi.tui_poll_key(TUI_CONST.resize_poll_interval_ms)
+      pending_event = nil
       chat.check_resize(state)
       if event ~= nil then
-        handle_key_event(state, event)
+        local batch = 0
+        while event ~= nil and state.running do
+          local key = event.key
+          if can_coalesce_text(event) then
+            local parts = { event.text }
+            local next_event = psi.tui_poll_key(0)
+            while
+              next_event ~= nil
+              and next_event.key == "text"
+              and type(next_event.text) == "string"
+              and #parts < 4096
+            do
+              parts[#parts + 1] = next_event.text
+              next_event = psi.tui_poll_key(0)
+            end
+            if #parts > 1 then
+              event = { key = "text", text = table.concat(parts) }
+            end
+            handle_key_event(state, event)
+            batch = batch + 1
+            if batch >= 64 or not state.running or state.busy then
+              pending_event = next_event
+              break
+            end
+            event = next_event
+          else
+            handle_key_event(state, event)
+            batch = batch + 1
+            if
+              not state.running
+              or state.busy
+              or (state.paste_chunks == nil and (batch >= 64 or stop_batch[key]))
+              or batch >= 256
+            then
+              break
+            end
+            event = psi.tui_poll_key(0)
+          end
+        end
       end
       if state.dirty or (state.ui and state.ui.dirty) then
         redraw(state)
