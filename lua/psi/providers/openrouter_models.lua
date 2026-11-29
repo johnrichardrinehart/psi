@@ -5,6 +5,7 @@
 -- and written back as JSON for future sessions.
 
 local prelude = require("psi.prelude")
+local auth_storage = require("psi.auth_storage")
 
 local M = {}
 
@@ -149,8 +150,12 @@ function M.model(slug)
 end
 
 function M.all()
-  load_cache()
-  if not fetched then
+  local models = load_cache()
+  if
+    not fetched
+    and next(models) == nil
+    and auth_storage.has_api_key("openrouter", "OPENROUTER_API_KEY")
+  then
     refresh()
   end
   return cache or {}

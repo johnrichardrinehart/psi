@@ -10,6 +10,8 @@ local M = {}
 local providers = {}
 local apis = {}
 local models = {}
+local all_models_cache = nil
+local all_models_cache_or = nil
 
 local function copy_table(t)
   local out = {}
@@ -50,6 +52,7 @@ function M.register_model(id, spec)
   spec = copy_table(spec or {})
   spec.id = id
   models[id] = spec
+  all_models_cache = nil
   return true
 end
 
@@ -112,32 +115,38 @@ function M.all_apis()
 end
 
 function M.all_models()
-  local out = {}
-  local seen = {}
-  for id, spec in pairs(models) do
-    local item = copy_table(spec)
-    item.id = id
-    seen[id] = true
-    out[#out + 1] = item
-  end
   local ok, openrouter_models = pcall(require, "psi.providers.openrouter_models")
   local openrouter_all = ok and openrouter_models and openrouter_models.all()
-  if type(openrouter_all) == "table" then
-    for slug, spec in pairs(openrouter_all) do
-      local id = "openrouter/" .. slug
-      if not seen[id] then
-        local item = copy_table(spec)
-        item.id = id
-        item.provider = "openrouter"
-        item.api = "openrouter-chat-completions"
-        out[#out + 1] = item
+
+  if all_models_cache == nil or all_models_cache_or ~= openrouter_all then
+    local built = {}
+    local seen = {}
+    for id, spec in pairs(models) do
+      local item = copy_table(spec)
+      item.id = id
+      seen[id] = true
+      built[#built + 1] = item
+    end
+    if type(openrouter_all) == "table" then
+      for slug, spec in pairs(openrouter_all) do
+        local id = "openrouter/" .. slug
+        if not seen[id] then
+          local item = copy_table(spec)
+          item.id = id
+          item.provider = "openrouter"
+          item.api = "openrouter-chat-completions"
+          built[#built + 1] = item
+        end
       end
     end
+    table.sort(built, function(a, b)
+      return a.id < b.id
+    end)
+    all_models_cache = built
+    all_models_cache_or = openrouter_all
   end
-  table.sort(out, function(a, b)
-    return a.id < b.id
-  end)
-  return out
+
+  return table.move(all_models_cache, 1, #all_models_cache, 1, {})
 end
 
 local function env(name, fallback)
