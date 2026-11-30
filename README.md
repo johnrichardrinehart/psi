@@ -1,5 +1,7 @@
 # psi: the portable coding agent
 
+![psi running on Haiku, with a floating sakura window and vertical red Japanese text over the terminal](docs/images/psi-on-haiku.webp)
+
 Coding agents are often slow, bloated and inscrutable. Complex for complexity's
 sake. Can you name all of Claude Code's features? How long does it take to
 compile Codex from source? (Hint: [almost an hour](https://hydra.nixos.org/build/331503530)
