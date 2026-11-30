@@ -5780,6 +5780,8 @@ int psi_vm_run_lua_mode(
         lua_pushboolean(vm->L, 1);
         lua_setfield(vm->L, -2, "resume");
     }
+    lua_pushboolean(vm->L, options->no_session);
+    lua_setfield(vm->L, -2, "no_session");
     if (options->continue_recent) {
         lua_pushboolean(vm->L, 1);
         lua_setfield(vm->L, -2, "continue_recent");

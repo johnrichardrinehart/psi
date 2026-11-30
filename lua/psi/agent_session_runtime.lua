@@ -135,7 +135,7 @@ function Runtime:bootstrap(options)
 
   path = session.ensure_default_path()
   if not path then
-    if options.require_session_path then
+    if options.require_session_path and not self.opts.no_session then
       return false, "could not determine default session path"
     end
     self.autosave_optional = true

@@ -29,6 +29,7 @@ struct psi_cli_options {
     long keep_recent;
     int resume;
     int continue_recent;
+    int no_session;
     int load_extensions;
     int no_context_files;
     int no_prompt_templates;

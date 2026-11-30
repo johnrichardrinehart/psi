@@ -174,6 +174,9 @@ end
 -- "no session path set" and surfacing "failed to save session file"
 -- in the status line.
 function M.ensure_default_path()
+  if psi.no_session then
+    return nil
+  end
   local current = psi.session_path()
   if current and current ~= "" then
     return current
@@ -1206,6 +1209,9 @@ end
 --     and must be replaced)
 --   * first ever save for this path
 function M.save(path)
+  if psi.no_session and (not path or path == "") then
+    return true
+  end
   M.ensure_id()
   if not path or path == "" then
     path = psi.session_path()

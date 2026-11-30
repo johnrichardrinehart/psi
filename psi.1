@@ -43,13 +43,16 @@ model to use with \-\-agent
 disable AGENTS.md and CLAUDE.md discovery (alias \-nc)
 .TP
 \fB\-\-no-extensions\fR
-disable user extension discovery
+disable user extension discovery (alias \-ne)
 .TP
 \fB\-\-no-prompt-templates\fR
 disable prompt template discovery (alias \-np)
 .TP
+\fB\-\-no-session\fR
+keep the session in memory without saving it
+.TP
 \fB\-\-no-trust\fR
-never load this directory's .psi resources
+skip this directory's .psi resources (aliases \-\-no\-approve, \-na)
 .TP
 \fB\-\-print\fR \fITEXT\fR
 run the bootstrap print\-mode handler
@@ -72,13 +75,13 @@ print the default coding\-agent system prompt
 \fB\-\-thinking\fR \fILEVEL\fR
 thinking level: off, minimal, low, medium, high, xhigh, max
 .TP
-\fB\-\-trust\fR
-trust this directory's .psi resources without prompting
+\fB-a\fR, \fB\-\-trust\fR
+trust this directory's .psi resources (alias \-\-approve)
 .TP
 \fB\-\-tui\fR
 run the inline interactive TUI
 .TP
-\fB\-\-version\fR
+\fB-v\fR, \fB\-\-version\fR
 show version
 .SH SLASH COMMANDS
 Available inside the interactive shell and TUI:
@@ -111,8 +114,8 @@ Import a JSONL session
 \fB/name <text>\fR
 Set the session display name
 .TP
-\fB/model <spec>\fR
-Switch model mid\-session
+\fB/model [<spec>|--refresh]\fR
+Switch model or refresh the OpenRouter catalog
 .TP
 \fB/set <setting> <value>\fR
 Set runtime options
@@ -181,6 +184,12 @@ Print the file path that defines a documented symbol
 \fBanthropic\fR
 default model claude-opus-4-8, override via PSI_ANTHROPIC_MODEL
 .TP
+\fBgithub-copilot\fR
+default model gpt-5-mini, override via PSI_GITHUB_COPILOT_MODEL
+.TP
+\fBmeta\fR
+default model muse-spark-1.3, override via PSI_META_MODEL
+.TP
 \fBmoonshot\fR
 default model k3, override via PSI_MOONSHOT_MODEL
 .TP
@@ -192,10 +201,16 @@ default model gpt-5.5, override via PSI_OPENAI_CODEX_MODEL
 .TP
 \fBopenrouter\fR
 default model google/gemini-3-flash-preview, override via PSI_OPENROUTER_MODEL
+.TP
+\fBradius\fR
+default model balanced, override via PSI_RADIUS_MODEL
+.TP
+\fBxai\fR
+default model grok-4.7, override via PSI_XAI_MODEL
 .SH ENVIRONMENT
 .TP
 \fBPSI_PROVIDER\fR
-Override default provider: anthropic, moonshot, ollama, openai-codex, openrouter.
+Override default provider: anthropic, github-copilot, meta, moonshot, ollama, openai-codex, openrouter, radius, xai.
 .TP
 \fBPSI_EXTENSIONS_DIR\fR
 Colon-separated list of extension directories scanned at boot.

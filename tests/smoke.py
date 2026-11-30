@@ -947,6 +947,20 @@ def t_anthropic_system_prompt_surrogate(psi: Psi):
 
 
 
+@test("session/no_session")
+def t_no_session(psi: Psi):
+    state = psi.tmp / "ephemeral-state"
+    env = {"XDG_STATE_HOME": str(state)}
+    path = psi.tmp / "existing.jsonl"
+    psi.run("--session", str(path), "--print", "original", env_extra=env)
+    before = path.read_bytes()
+    for selector in ([], ["--session", str(path)], ["--continue"], ["--resume"]):
+        out = psi.run("--no-session", *selector, "--print", "temporary", env_extra=env).stdout
+        assert_contains(out, "session-messages: 1", "fresh in-memory turn")
+    assert path.read_bytes() == before
+    assert not list(state.rglob("*.jsonl"))
+
+
 @test("session/list_sessions_for_cwd")
 def t_session_list_sessions_for_cwd(psi: Psi):
     project = psi.tmp / "project-list"

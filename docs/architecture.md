@@ -71,9 +71,10 @@ useful before the binary is installed. Regenerate this table from
 | `--max-tokens` | `N` | max output tokens for --agent |
 | `--model` | `MODEL` | model to use with --agent |
 | `--no-context-files` | — | disable AGENTS.md and CLAUDE.md discovery (alias -nc) |
-| `--no-extensions` | — | disable user extension discovery |
+| `--no-extensions` | — | disable user extension discovery (alias -ne) |
 | `--no-prompt-templates` | — | disable prompt template discovery (alias -np) |
-| `--no-trust` | — | never load this directory's .psi resources |
+| `--no-session` | — | keep the session in memory without saving it |
+| `--no-trust` | — | skip this directory's .psi resources (aliases --no-approve, -na) |
 | `--print` | `TEXT` | run the bootstrap print-mode handler |
 | `--prompt-template` | `FILE` | load an extra prompt template file or directory |
 | `--repl` | — | run the interactive line editor shell |
@@ -81,9 +82,9 @@ useful before the binary is installed. Regenerate this table from
 | `--session` | `FILE` | load and save a JSONL session file |
 | `--system-prompt` | — | print the default coding-agent system prompt |
 | `--thinking` | `LEVEL` | thinking level: off, minimal, low, medium, high, xhigh, max |
-| `--trust` | — | trust this directory's .psi resources without prompting |
+| `-a`, `--trust` | — | trust this directory's .psi resources (alias --approve) |
 | `--tui` | — | run the inline interactive TUI |
-| `--version` | — | show version |
+| `-v`, `--version` | — | show version |
 <!-- @end -->
 
 ### Lua runtime

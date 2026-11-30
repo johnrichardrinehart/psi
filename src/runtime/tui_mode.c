@@ -416,7 +416,9 @@ int psi_run_tui_mode(const struct psi_cli_options *options) {
     psi_tui_has_original_termios = 0;
     close(psi_tui_terminal_fd);
     psi_tui_terminal_fd = -1;
-    psi_tui_print_resume_command(&session);
+    if (!options->no_session) {
+        psi_tui_print_resume_command(&session);
+    }
     psi_vm_destroy(&vm);
     psi_session_free(&session);
     return status;

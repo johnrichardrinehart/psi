@@ -434,6 +434,7 @@ local DISPATCH = {
 
 function M.run(opts)
   opts = opts or {}
+  psi.no_session = not not opts.no_session
   psi.no_context_files = not not opts.no_context_files
   if psi.prompt_templates then
     if opts.no_prompt_templates then

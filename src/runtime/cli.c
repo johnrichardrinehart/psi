@@ -31,6 +31,7 @@ struct psi_cli_argtable {
     struct arg_int *max_tokens;
     struct arg_int *compact;
     struct arg_str *session;
+    struct arg_lit *no_session;
     struct arg_lit *resume;
     struct arg_lit *continue_recent;
     struct arg_lit *chat;
@@ -67,7 +68,7 @@ static int psi_cli_build_argtable(struct psi_cli_argtable *args) {
     args->table_count = 0u;
 
     args->help = arg_lit0("h", "help", "show help");
-    args->version = arg_lit0(NULL, "version", "show version");
+    args->version = arg_lit0("v", "version", "show version");
     args->tui = arg_lit0(NULL, "tui", "run the inline interactive TUI");
     args->repl = arg_lit0(NULL, "repl", "run the interactive line editor shell");
     args->print = arg_str0(NULL, "print", "TEXT", "run the bootstrap print-mode handler");
@@ -83,12 +84,13 @@ static int psi_cli_build_argtable(struct psi_cli_argtable *args) {
     args->compact = arg_int0(
         NULL, "compact", "N", "compact the current session, keeping the most recent N messages");
     args->session = arg_str0(NULL, "session", "FILE", "load and save a JSONL session file");
+    args->no_session = arg_lit0(NULL, "no-session", "keep the session in memory without saving it");
     args->resume = arg_lit0("r", "resume", "pick a session to resume (TUI picker)");
     args->continue_recent =
         arg_lit0("c", "continue", "continue the most recent session for the current directory");
     args->chat = arg_lit0(
         NULL, "chat", "use the chat-style TUI (transcript flows into terminal scrollback)");
-    args->no_extensions = arg_lit0(NULL, "no-extensions", "disable user extension discovery");
+    args->no_extensions = arg_lit0(NULL, "no-extensions", "disable user extension discovery (alias -ne)");
     args->no_context_files =
         arg_lit0(NULL, "no-context-files", "disable AGENTS.md and CLAUDE.md discovery (alias -nc)");
     args->no_prompt_templates =
@@ -96,8 +98,8 @@ static int psi_cli_build_argtable(struct psi_cli_argtable *args) {
     args->prompt_template = arg_str0(
         NULL, "prompt-template", "FILE", "load an extra prompt template file or directory");
     args->trust =
-        arg_lit0(NULL, "trust", "trust this directory's .psi resources without prompting");
-    args->no_trust = arg_lit0(NULL, "no-trust", "never load this directory's .psi resources");
+        arg_lit0("a", "trust", "trust this directory's .psi resources (alias --approve)");
+    args->no_trust = arg_lit0(NULL, "no-trust", "skip this directory's .psi resources (aliases --no-approve, -na)");
     args->end = arg_end(20);
 
     status = psi_cli_argtable_add(args, args->help);
@@ -114,6 +116,7 @@ static int psi_cli_build_argtable(struct psi_cli_argtable *args) {
     status |= psi_cli_argtable_add(args, args->max_tokens);
     status |= psi_cli_argtable_add(args, args->compact);
     status |= psi_cli_argtable_add(args, args->session);
+    status |= psi_cli_argtable_add(args, args->no_session);
     status |= psi_cli_argtable_add(args, args->resume);
     status |= psi_cli_argtable_add(args, args->continue_recent);
     status |= psi_cli_argtable_add(args, args->chat);
@@ -148,7 +151,13 @@ static int psi_cli_normalize_argv(
 
     out_index = 0;
     for (index = 0; index < argc; index++) {
-        if (strcmp(argv[index], "-nc") == 0) {
+        if (strcmp(argv[index], "--approve") == 0) {
+            copy[out_index++] = "--trust";
+        } else if (strcmp(argv[index], "--no-approve") == 0 || strcmp(argv[index], "-na") == 0) {
+            copy[out_index++] = "--no-trust";
+        } else if (strcmp(argv[index], "-ne") == 0) {
+            copy[out_index++] = "--no-extensions";
+        } else if (strcmp(argv[index], "-nc") == 0) {
             copy[out_index++] = "--no-context-files";
         } else if (strcmp(argv[index], "-np") == 0) {
             copy[out_index++] = "--no-prompt-templates";
@@ -269,6 +278,7 @@ int psi_cli_parse(struct psi_cli_options *options, int argc, char **argv) {
     if (args.boot->count > 0) {
         options->boot_file = args.boot->sval[0];
     }
+    options->no_session = args.no_session->count > 0;
     if (args.session->count > 0) {
         options->session_file = args.session->sval[0];
     }
@@ -277,6 +287,12 @@ int psi_cli_parse(struct psi_cli_options *options, int argc, char **argv) {
     }
     if (args.continue_recent->count > 0) {
         options->continue_recent = 1;
+    }
+    /* Like Pi, in-memory startup takes precedence over session selectors. */
+    if (options->no_session) {
+        options->resume = 0;
+        options->continue_recent = 0;
+        options->session_file = NULL;
     }
     if (options->resume && options->continue_recent) {
         fprintf(stderr, "--resume and --continue are mutually exclusive\n");
