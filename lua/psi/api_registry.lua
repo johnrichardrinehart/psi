@@ -77,6 +77,11 @@ function M.model(id)
   local prefix = "openrouter/"
   if slug:sub(1, #prefix) == prefix then
     slug = slug:sub(#prefix + 1)
+  else
+    local owner = slug:match("^([^/]+)/")
+    if owner and providers[owner] then
+      return nil
+    end
   end
 
   local ok, openrouter_models = pcall(require, "psi.providers.openrouter_models")
@@ -615,7 +620,8 @@ function M.resolve_descriptor(model)
     return nil
   end
   local real_model = M.resolve_model(spec.name, requested)
-  local meta = M.model(canonical_id(spec.name, real_model)) or M.model(real_model) or {}
+  local fallback = spec.name == "openrouter" and M.model(real_model) or models[real_model]
+  local meta = M.model(canonical_id(spec.name, real_model)) or fallback or {}
   local out = copy_table(meta)
   out.provider = spec.name
   out.api = out.api or spec.api
