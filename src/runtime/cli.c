@@ -90,16 +90,17 @@ static int psi_cli_build_argtable(struct psi_cli_argtable *args) {
         arg_lit0("c", "continue", "continue the most recent session for the current directory");
     args->chat = arg_lit0(
         NULL, "chat", "use the chat-style TUI (transcript flows into terminal scrollback)");
-    args->no_extensions = arg_lit0(NULL, "no-extensions", "disable user extension discovery (alias -ne)");
+    args->no_extensions =
+        arg_lit0(NULL, "no-extensions", "disable user extension discovery (alias -ne)");
     args->no_context_files =
         arg_lit0(NULL, "no-context-files", "disable AGENTS.md and CLAUDE.md discovery (alias -nc)");
     args->no_prompt_templates =
         arg_lit0(NULL, "no-prompt-templates", "disable prompt template discovery (alias -np)");
     args->prompt_template = arg_str0(
         NULL, "prompt-template", "FILE", "load an extra prompt template file or directory");
-    args->trust =
-        arg_lit0("a", "trust", "trust this directory's .psi resources (alias --approve)");
-    args->no_trust = arg_lit0(NULL, "no-trust", "skip this directory's .psi resources (aliases --no-approve, -na)");
+    args->trust = arg_lit0("a", "trust", "trust this directory's .psi resources (alias --approve)");
+    args->no_trust = arg_lit0(
+        NULL, "no-trust", "skip this directory's .psi resources (aliases --no-approve, -na)");
     args->end = arg_end(20);
 
     status = psi_cli_argtable_add(args, args->help);
