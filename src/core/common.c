@@ -17,6 +17,9 @@ char *psi_strdup_n(const char *text, size_t length) {
         return copy;
     }
 
+    if (length == (size_t)-1) {
+        return NULL;
+    }
     copy = (char *)malloc(length + 1u);
     if (copy == NULL) {
         return NULL;
