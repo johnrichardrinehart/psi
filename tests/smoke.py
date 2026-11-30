@@ -1552,10 +1552,24 @@ def t_tui_resizes_without_input(psi: Psi):
 
     inline_small, inline_large = output_after_resize(["--tui"], b"/quit\r")
     assert_bytes_contains(inline_small, b"\x1b[?2026h", "inline TUI redraw after shrink")
+    assert_bytes_contains(inline_small, b"\x1b[1;1H\x1b[2K", "inline TUI shrink repaints from row 1")
+    assert_bytes_not_contains(inline_small, b"\x1b[J", "inline TUI shrink avoids CSI J scroll-on-clear")
+    assert_bytes_not_contains(inline_small, b"\x1b[3J", "inline TUI shrink preserves shell scrollback")
     assert_bytes_contains(inline_large, b"\x1b[?2026h", "inline TUI redraw after grow")
+    assert_bytes_contains(inline_large, b"\x1b[1;1H\x1b[2K", "inline TUI grow repaints from row 1")
+    assert_bytes_not_contains(inline_large, b"\x1b[J", "inline TUI grow avoids CSI J scroll-on-clear")
+    assert_bytes_not_contains(inline_large, b"\x1b[3J", "inline TUI grow preserves shell scrollback")
     chat_small, chat_large = output_after_resize(["--chat"], b"/quit\r")
-    assert_bytes_contains(chat_small, b"\x1b[?2026h", "chat TUI redraw after shrink")
-    assert_bytes_contains(chat_large, b"\x1b[?2026h", "chat TUI redraw after grow")
+    assert_bytes_contains(
+        chat_small,
+        b"\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[3J",
+        "chat TUI shrink clears stale scrollback inside synchronized output",
+    )
+    assert_bytes_contains(
+        chat_large,
+        b"\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[3J",
+        "chat TUI grow clears stale scrollback inside synchronized output",
+    )
     picker_small, picker_large = output_after_resize(
         ["--tui", "--resume"], b"\x1b", expected_exit=1
     )

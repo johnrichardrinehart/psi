@@ -135,6 +135,7 @@ local function normalize_frame(frame)
     lines = lines,
     cursor = cursor,
     force_full = not not frame.force_full,
+    full_viewport = not not frame.full_viewport,
     scroll_region_safe = not not frame.scroll_region_safe,
     alt_screen = not not frame.alt_screen,
   }
@@ -169,18 +170,44 @@ function Backend:render_full(frame)
   if not self.use_line_primitive and type(psi.tui_write) == "function" then
     local out = { SYNC_BEGIN, HIDE_CURSOR }
     local current_row = self.cursor_row
+    local prev_height = self.height
+    if frame.alt_screen or (current_row ~= nil and frame.full_viewport) then
+      -- The frame owns the full physical terminal viewport (rows 1..height).
+      -- Repaint with absolute row positioning (no CRLF, no CSI J, no CSI 3J)
+      -- matching pi-tui's fullscreen renderer so tmux/rmux scroll-on-clear is
+      -- never triggered, resize reflow cannot drift the cursor into scrolling,
+      -- and pre-psi shell scrollback is preserved.
+      for row, line in ipairs(frame.lines) do
+        out[#out + 1] = CSI .. tostring(row) .. ";1H" .. CSI .. "2K" .. line
+      end
+      out[#out + 1] = CSI .. tostring(cursor.row) .. ";" .. tostring(cursor.col) .. "H"
+      out[#out + 1] = cursor.visible and SHOW_CURSOR or HIDE_CURSOR
+      out[#out + 1] = SYNC_END
+      self.cursor_row = cursor.row
+      self.height = frame.height
+      psi.tui_write(table.concat(out))
+      return
+    end
     if current_row ~= nil then
       current_row = move_to_row(out, current_row, 1)
     else
       current_row = 1
-      out[#out + 1] = "\r"
+      out[#out + 1] = "\r" .. CSI .. "J"
     end
-    out[#out + 1] = CSI .. "J"
     for row, line in ipairs(frame.lines) do
       out[#out + 1] = CSI .. "2K"
       out[#out + 1] = line
       if row < #frame.lines then
         out[#out + 1] = "\r\n"
+        current_row = current_row + 1
+      end
+    end
+    if prev_height ~= nil and prev_height > #frame.lines then
+      -- Clear shrunk tail rows explicitly with CSI 2K (matching pi-tui) so
+      -- CSI J is never emitted on subsequent repaints and tmux/rmux
+      -- scroll-on-clear cannot trigger.
+      for _ = 1, prev_height - #frame.lines do
+        out[#out + 1] = "\r\n" .. CSI .. "2K"
         current_row = current_row + 1
       end
     end

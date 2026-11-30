@@ -13,7 +13,7 @@ local snapshots = rt._debug_chat_redraw_sequence({
   { kind = "set_input", text = "ab" },
 })
 local s2, s3 = snapshots[2], snapshots[3]
-local up_seq = "\27[" .. tostring(snapshots[1].cursor_offset) .. "F"
+local up_seq = "\27[?2026h\27[?25l\27[" .. tostring(snapshots[1].cursor_offset) .. "F"
 return table.concat({
   tostring(s2.cursor_offset == snapshots[1].cursor_offset),
   tostring(s3.cursor_offset == s2.cursor_offset),

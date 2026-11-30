@@ -188,6 +188,43 @@ function chat.set_alt_screen(enter)
   end
 end
 
+local function with_picker_alt_screen(state, fn)
+  if state and state.alt_screen_active then
+    return fn(), true
+  end
+  local term = ((state and state.caps and state.caps.term) or os.getenv("TERM") or ""):lower()
+  local alt_ok = type(psi.tui_write) == "function"
+    and not (state and state.caps and state.caps.ansi == false)
+    and term ~= ""
+    and term ~= "dumb"
+    and term ~= "linux"
+    and not term:match("^vt%d")
+    and not term:match("^cons")
+  if not alt_ok then
+    local ok, result = pcall(fn)
+    if type(psi.tui_write) == "function" then
+      psi.tui_write("\27[0m\27[2J\27[H")
+    end
+    if not ok then
+      error(result, 0)
+    end
+    return result, false
+  end
+  psi.tui_write("\27[?1049h\27[2J\27[H")
+  if type(psi.tui_set_alt_screen_active) == "function" then
+    psi.tui_set_alt_screen_active(true)
+  end
+  local ok, result = pcall(fn)
+  psi.tui_write("\27[0m\27[?25h\27[?1049l")
+  if type(psi.tui_set_alt_screen_active) == "function" then
+    psi.tui_set_alt_screen_active(false)
+  end
+  if not ok then
+    error(result, 0)
+  end
+  return result, true
+end
+
 local EMPTY = ""
 local NEWLINE = "\n"
 local FALLBACK_PROMPT_PREFIX_FIRST = ""
@@ -1115,6 +1152,8 @@ local function new_state(opts, runtime)
     chat_live_rows = 0,
     chat_cursor_offset = 0,
     chat_first_paint = false,
+    chat_rendered_width = nil,
+    chat_rendered_height = nil,
   }
   refresh_input_layout(state)
   if tui.run_startup_hooks then
@@ -2579,6 +2618,8 @@ local function redraw(state)
       state.chat_first_paint = false
       state.chat_cursor_offset = 0
       state.chat_live_rows = 0
+      state.chat_rendered_width = nil
+      state.chat_rendered_height = nil
     end
     state.force_full_redraw = false
     state.reanchor_renderer = false
@@ -2754,6 +2795,7 @@ local function redraw(state)
   if state.ui and type(state.ui.consume_force_full) == "function" then
     force_full = force_full or state.ui:consume_force_full()
   end
+  local full_viewport = state.alt_screen_active or frame_height == state.terminal_height
   state.renderer = state.renderer:render({
     width = frame_width,
     height = frame_height,
@@ -2764,7 +2806,8 @@ local function redraw(state)
       visible = state.show_hardware_cursor,
     },
     force_full = force_full,
-    scroll_region_safe = state.alt_screen_active or frame_height == state.terminal_height,
+    full_viewport = full_viewport,
+    scroll_region_safe = full_viewport,
     alt_screen = state.alt_screen_active,
   })
   state.force_full_redraw = false
@@ -2798,30 +2841,44 @@ function chat.redraw(state)
   refresh_input_layout(state)
 
   local frame_width = math.max(1, state.width - 1)
-  local out = {}
+  local out = { "\27[?2026h\27[?25l" }
   local function panel_join(prev, entry)
     return (prev and prev.kind == "tool_call" and entry.kind == "tool_result")
       or (prev and prev.kind == "tool_result" and entry.kind == "tool_result")
   end
 
-  -- 1. Erase previous live region or prepare clean line for first paint.
+  -- 1. Re-anchor at the top of the previous live region, handle resize, or
+  -- prepare a clean line for first paint.
   --
   -- After the previous redraw, the cursor sits at the prompt row INSIDE
   -- the live region (state.chat_cursor_offset rows below the region's
-  -- top). To re-anchor we go up that offset to reach the top, then
-  -- erase from there to end of screen. Using chat_live_rows here would
-  -- overshoot and clobber whatever's above (the user's shell prompt and
-  -- any terminal scrollback).
-  if state.chat_first_paint then
+  -- top). To re-anchor we go up that offset to reach the top, and then
+  -- clear each rewritten line with CSI 2K rather than emitting CSI J
+  -- (matching pi-tui, so tmux/rmux scroll-on-clear is never triggered).
+  local prev_live_rows = tonumber(state.chat_live_rows) or 0
+  local width_changed = state.chat_rendered_width ~= state.width
+  local height_changed = state.chat_rendered_height ~= state.height
+  local termux = (os.getenv("TERMUX_VERSION") or "") ~= ""
+  local height_overflow = height_changed
+    and (prev_live_rows > state.height or (tonumber(state.chat_cursor_offset) or 0) >= state.height)
+  local resized = state.chat_first_paint
+    and state.chat_rendered_width ~= nil
+    and (width_changed or (height_changed and (not termux or height_overflow)))
+  if resized then
+    -- Terminal dimensions changed: wipe stale narrow/reflowed scrollback
+    -- and re-commit the transcript cleanly wrapped at the new width.
+    out[#out + 1] = "\27[2J\27[H\27[3J"
+    state.chat_committed_entry_count = 0
+    prev_live_rows = 0
+  elseif state.chat_first_paint then
     local up = tonumber(state.chat_cursor_offset) or 0
     if up > 0 then
       out[#out + 1] = "\27[" .. up .. "F"
     else
       out[#out + 1] = "\r"
     end
-    out[#out + 1] = "\27[J"
   else
-    out[#out + 1] = "\r\27[J"
+    out[#out + 1] = "\r"
     state.chat_first_paint = true
   end
 
@@ -2833,6 +2890,7 @@ function chat.redraw(state)
   -- stays at the current column. Use "\r\n" everywhere to anchor each
   -- new line at column 1, otherwise the next line gets emitted starting
   -- where the previous one ended.
+  local committed_lines = 0
   local committed_target = math.max(0, #state.entries - 1)
   while state.chat_committed_entry_count < committed_target do
     local idx = state.chat_committed_entry_count + 1
@@ -2840,15 +2898,20 @@ function chat.redraw(state)
     local prev = state.entries[idx - 1]
     local next_entry = state.entries[idx + 1]
     if idx > 1 and not panel_join(prev, entry) then
-      out[#out + 1] = "\r\n"
+      out[#out + 1] = "\27[2K\r\n"
+      committed_lines = committed_lines + 1
     end
     for _, line in ipairs(entry_render_lines(state, entry)) do
+      out[#out + 1] = "\27[2K"
       out[#out + 1] = style_line(line)
       out[#out + 1] = "\27[0m\r\n"
+      committed_lines = committed_lines + 1
     end
     if entry.kind == "tool_result" and (not next_entry or next_entry.kind ~= "tool_result") then
+      out[#out + 1] = "\27[2K"
       out[#out + 1] = ansi.yellow(chat.glyphs.corner_up)
       out[#out + 1] = "\27[0m\r\n"
+      committed_lines = committed_lines + 1
     end
     state.chat_committed_entry_count = idx
   end
@@ -2988,7 +3051,6 @@ function chat.redraw(state)
   cursor_target_idx = chrome_start - 1 + relative_cursor
 
   -- Keep transcript output intact; only editor chrome is height-limited.
-  out[#out + 1] = "\27[?2026h\27[?25l"
   for i, line in ipairs(live_lines) do
     -- Chat positions the cursor explicitly below; internal frame markers
     -- must never escape to the terminal (APC/BEL is not portable).
@@ -2997,11 +3059,21 @@ function chat.redraw(state)
     if marker_start then
       line = line:sub(1, marker_start - 1) .. line:sub(marker_end + 1)
     end
+    out[#out + 1] = "\27[2K"
     out[#out + 1] = tui_text.clip_ansi(line, frame_width)
     out[#out + 1] = "\27[0m"
     if i < #live_lines then
       out[#out + 1] = "\r\n"
     end
+  end
+  local extra_rows = math.min(prev_live_rows, state.height) - (committed_lines + #live_lines)
+  if extra_rows > 0 then
+    -- Clear shrunk tail rows explicitly with CSI 2K (matching pi-tui) so
+    -- CSI J is never emitted and tmux/rmux scroll-on-clear cannot trigger.
+    for _ = 1, extra_rows do
+      out[#out + 1] = "\r\n\27[2K"
+    end
+    out[#out + 1] = "\27[" .. extra_rows .. "A"
   end
 
   local rows_up = #live_lines - cursor_target_idx
@@ -3018,6 +3090,8 @@ function chat.redraw(state)
   out[#out + 1] = (state.show_hardware_cursor and "\27[?25h" or "\27[?25l") .. "\27[?2026l"
 
   state.chat_live_rows = #live_lines
+  state.chat_rendered_width = state.width
+  state.chat_rendered_height = state.height
   state.chat_cursor_offset =
     math.min(math.max(0, cursor_target_idx - 1), math.max(0, state.height - rows_up - 1))
   if type(psi.tui_write) == "function" then
@@ -4915,8 +4989,12 @@ local function handle_command(state, line, opts)
   end
 
   if action.kind == "model-picker" then
-    local selected = choose_model_tui(state.model and state.model.ref or state.opts.model)
-    state.reanchor_renderer = true
+    local selected, used_alt = with_picker_alt_screen(state, function()
+      return choose_model_tui(state.model and state.model.ref or state.opts.model)
+    end)
+    if not used_alt then
+      state.reanchor_renderer = true
+    end
     state.force_full_redraw = true
     state.dirty = true
     if selected == nil then
@@ -4993,8 +5071,12 @@ local function handle_command(state, line, opts)
   end
 
   if action.kind == "resume-picker" then
-    local selected = choose_session_tui(session.list_sessions(psi.cwd()))
-    state.reanchor_renderer = true
+    local selected, used_alt = with_picker_alt_screen(state, function()
+      return choose_session_tui(session.list_sessions(psi.cwd()))
+    end)
+    if not used_alt then
+      state.reanchor_renderer = true
+    end
     state.force_full_redraw = true
     state.dirty = true
     if not selected then
