@@ -37,6 +37,7 @@ assert(
   "expected bare model to stay on moonshot, got " .. tostring(d_bare and d_bare.ref)
 )
 assert(d_bare.reasoning == true)
+assert(registry.resolve_descriptor("gpt-5.5").ref == "openai-codex/gpt-5.5")
 assert(agent.thinking_level_for(d_bare) == "medium")
 
 -- Status bar preserves provider metadata whether given a full ref or (provider, id).

@@ -590,8 +590,19 @@ function M.resolve_route(model)
     if providers[configured_provider] and M.provider_has_auth(configured_provider) then
       return providers[configured_provider], model
     end
-    if configured_spec and M.provider_has_auth(configured_spec.name) then
+    if
+      configured_spec
+      and (model == configured_id or models[canonical_id(configured_spec.name, model)])
+      and M.provider_has_auth(configured_spec.name)
+    then
       return configured_spec, model
+    end
+    -- A bare ID from another registered provider is not a model override
+    -- within the default provider. Match locally before the auth fallback.
+    for _, item in ipairs(M.all_providers()) do
+      if models[canonical_id(item.name, model)] and M.provider_has_auth(item.name) then
+        return providers[item.name], model
+      end
     end
   end
 
