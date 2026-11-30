@@ -6393,7 +6393,10 @@ function M.run(opts)
       tick(state)
     end)
     chat.sched.set_tick_hook(function(req)
-      if type(req) ~= "table" or type(req.ms) ~= "number" or req.ms <= 1 or not state.busy then
+      if type(req) ~= "table" or (req.kind ~= "http" and req.kind ~= "proc") then
+        return
+      end
+      if type(req.ms) ~= "number" or req.ms <= 1 or not state.busy then
         return
       end
       local ui_dirty = state.layout_mode ~= chat.CHAT and state.ui and state.ui.dirty

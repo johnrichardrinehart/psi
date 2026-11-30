@@ -26,6 +26,9 @@ local saved_save = session_mod.save
 local saved_http_resolver = sched.resolvers["http"]
 
 local stubs = {
+  sleep_ms = function(ms)
+    assert(ms == 100, "scheduler shortened a requested sleep")
+  end,
   time_ms = function()
     return fake_now
   end,
@@ -91,6 +94,7 @@ package.loaded["test_sched_provider"] = {
     -- and clamp the next 50ms http_poll to 12ms.
     fake_now = 1104
     obs.on_assistant_text_delta("delta2 ")
+    sched.sleep_ms(100)
     sched.http_poll("fake-handle", 50)
     results.clamped_ms = poll_requests[#poll_requests]
     -- Next tick at t=1116 flushes deferred delta 2.
