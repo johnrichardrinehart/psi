@@ -2764,6 +2764,8 @@ local function redraw(state)
       visible = state.show_hardware_cursor,
     },
     force_full = force_full,
+    scroll_region_safe = state.alt_screen_active or frame_height == state.terminal_height,
+    alt_screen = state.alt_screen_active,
   })
   state.force_full_redraw = false
   state.reanchor_renderer = false

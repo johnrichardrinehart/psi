@@ -135,6 +135,8 @@ local function normalize_frame(frame)
     lines = lines,
     cursor = cursor,
     force_full = not not frame.force_full,
+    scroll_region_safe = not not frame.scroll_region_safe,
+    alt_screen = not not frame.alt_screen,
   }
 end
 
@@ -204,12 +206,93 @@ function Backend:render_full(frame)
   end
 end
 
-function Backend:render_diff(frame, ranges)
+local function detect_scroll_region(prev, next_lines, min_top)
+  local n = #next_lines
+  if #prev ~= n or n < min_top + 5 then
+    return nil
+  end
+  local best = nil
+  local max_k = math.min(4, math.floor((n - min_top) / 2))
+  for _, dir in ipairs({ 1, -1 }) do
+    for k = 1, max_k do
+      local scan_start = dir == 1 and min_top or (min_top + k)
+      local scan_end = dir == 1 and (n - k) or n
+      local run_start = nil
+      local run_changed = 0
+      local run_nonempty = 0
+      for r = scan_start, scan_end + 1 do
+        local match = r <= scan_end and next_lines[r] == prev[r + dir * k]
+        if match then
+          if run_start == nil then
+            run_start = r
+            run_changed = 0
+            run_nonempty = 0
+          end
+          if next_lines[r] ~= prev[r] then
+            run_changed = run_changed + 1
+          end
+          if next_lines[r] ~= LINE_RESET then
+            run_nonempty = run_nonempty + 1
+          end
+        elseif run_start ~= nil then
+          local run_end = r - 1
+          local run_len = run_end - run_start + 1
+          if run_len >= math.max(4, k * 2) and run_changed >= 4 and run_nonempty >= 2 then
+            local saved = run_changed
+            if best == nil or saved > best.saved then
+              local top = dir == 1 and run_start or (run_start - k)
+              local bottom = dir == 1 and (run_end + k) or run_end
+              best = { dir = dir, k = k, top = top, bottom = bottom, saved = saved }
+            end
+          end
+          run_start = nil
+        end
+      end
+    end
+  end
+  return best
+end
+
+function Backend:render_diff(frame, ranges, previous_lines)
   local cursor = frame.cursor
 
   if not self.use_line_primitive and type(psi.tui_write) == "function" then
     local out = { SYNC_BEGIN, HIDE_CURSOR }
     local current_row = self.cursor_row or 1
+    if frame.scroll_region_safe and previous_lines ~= nil and self.cursor_row ~= nil then
+      local changed_total = 0
+      for _, range in ipairs(ranges) do
+        changed_total = changed_total + (range.last - range.first + 1)
+      end
+      if changed_total >= 6 then
+        local min_top = frame.alt_screen and 1 or 2
+        local scroll = detect_scroll_region(previous_lines, frame.lines, min_top)
+        if scroll ~= nil then
+          local top, bottom, k, dir = scroll.top, scroll.bottom, scroll.k, scroll.dir
+          out[#out + 1] = CSI .. tostring(top) .. ";" .. tostring(bottom) .. "r"
+          if dir == 1 then
+            out[#out + 1] = CSI .. tostring(bottom) .. ";1H" .. string.rep("\n", k)
+          else
+            out[#out + 1] = CSI .. tostring(top) .. ";1H" .. string.rep(ESC .. "M", k)
+          end
+          out[#out + 1] = CSI .. "r" .. CSI .. "1;1H"
+          current_row = 1
+          local scrolled_prev = {}
+          for r = 1, #previous_lines do
+            if r >= top and r <= bottom then
+              if dir == 1 then
+                scrolled_prev[r] = (r + k <= bottom) and previous_lines[r + k] or LINE_RESET
+              else
+                scrolled_prev[r] = (r - k >= top) and previous_lines[r - k] or LINE_RESET
+              end
+            else
+              scrolled_prev[r] = previous_lines[r]
+            end
+          end
+          ranges = find_changed_ranges(scrolled_prev, frame.lines)
+        end
+      end
+    end
     for _, range in ipairs(ranges) do
       for row = range.first, range.last do
         current_row = move_to_row(out, current_row, row)
@@ -324,7 +407,7 @@ function Renderer:render(frame)
     self.diff_redraws = self.diff_redraws + 1
     self.last_mode = "diff"
     self.last_full_reason = nil
-    self.backend:render_diff(next_frame, ranges)
+    self.backend:render_diff(next_frame, ranges, self.previous_lines)
   end
 
   self.previous_lines = next_frame.lines
