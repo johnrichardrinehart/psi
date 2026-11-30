@@ -620,8 +620,10 @@ function M.resolve_descriptor(model)
     return nil
   end
   local real_model = M.resolve_model(spec.name, requested)
-  local fallback = spec.name == "openrouter" and M.model(real_model) or models[real_model]
-  local meta = M.model(canonical_id(spec.name, real_model)) or fallback or {}
+  local meta = M.model(canonical_id(spec.name, real_model))
+    or (spec.name == "openrouter" and M.model(real_model))
+    or models[real_model]
+    or {}
   local out = copy_table(meta)
   out.provider = spec.name
   out.api = out.api or spec.api

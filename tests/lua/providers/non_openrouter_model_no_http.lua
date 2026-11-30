@@ -43,6 +43,10 @@ local ok, err = pcall(function()
   )
   assert(http_calls == 0)
 
+  registry.register_model("openrouter/vendor/local-only", { provider = "openrouter" })
+  assert(registry.resolve_descriptor("openrouter/vendor/local-only").id == "vendor/local-only")
+  assert(http_calls == 0, "exact local hits must not fetch the catalog")
+
   -- OpenRouter prefixed and unprefixed non-provider vendor slugs still resolve.
   local or_full = registry.model("openrouter/google/gemini-3-flash-preview")
   local or_slug = registry.model("google/gemini-3-flash-preview")
