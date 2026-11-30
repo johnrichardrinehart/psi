@@ -3020,6 +3020,9 @@ function chat.redraw(state)
   if type(psi.tui_write) == "function" then
     psi.tui_write(table.concat(out))
   end
+  if state.ui and type(state.ui.consume_dirty) == "function" then
+    state.ui:consume_dirty()
+  end
   state.dirty = false
 end
 
