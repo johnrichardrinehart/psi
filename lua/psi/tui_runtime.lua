@@ -1172,8 +1172,7 @@ local function exit_history_browse(state)
 end
 
 local function history_input_target(state)
-  return not state.busy
-    and state.editor_mode == "insert"
+  return state.editor_mode == "insert"
     and state.selection_anchor == nil
     and state.pending_key == nil
     and not state.history_search_active
