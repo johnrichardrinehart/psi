@@ -42,7 +42,7 @@ local FRAME_WIDTH_MARGIN = 1
 
 local TUI_CONST = {
   busy_animation_interval_ms = 80,
-  busy_redraw_min_interval_ms = 33,
+  busy_redraw_min_interval_ms = 16,
   resize_poll_interval_ms = 200,
   byte_bel = 7,
   byte_backslash = 92,
@@ -75,6 +75,7 @@ chat.startup = require("psi.tui_startup")
 chat.theme = require("psi.theme")
 chat.glyphs = require("psi.glyphs")
 chat.thinking = require("psi.thinking")
+chat.sched = require("psi.sched")
 
 function chat.editor_push_undo(state)
   state.editor_undo_stack = state.editor_undo_stack or {}
@@ -5883,21 +5884,31 @@ local function tick(state)
     end
     handle_key_event(state, event)
   end
+  local ui_dirty = state.layout_mode ~= chat.CHAT and state.ui and state.ui.dirty
+  local has_content_dirty = state.dirty or ui_dirty
+  local now = state.busy and now_ms() or nil
   if state.busy then
-    local now = now_ms()
-    if state.busy_next_frame_at == nil or now >= state.busy_next_frame_at then
-      state.busy_tick = (state.busy_tick or 0) + 1
-      state.busy_phase = ((state.busy_phase or 0) % 3) + 1
-      state.busy_next_frame_at = now + TUI_CONST.busy_animation_interval_ms
-      state.dirty = true
+    local last = state.last_busy_paint_at
+    local anim_due = state.busy_next_frame_at == nil or now >= state.busy_next_frame_at
+    if anim_due then
+      local standalone_due = last == nil
+        or now - last >= TUI_CONST.busy_animation_interval_ms
+        or now < last
+      if has_content_dirty or standalone_due then
+        state.busy_tick = (state.busy_tick or 0) + 1
+        state.busy_phase = ((state.busy_phase or 0) % 3) + 1
+        state.busy_next_frame_at = now + TUI_CONST.busy_animation_interval_ms
+        if standalone_due then
+          state.dirty = true
+        end
+      end
     end
   end
-  if state.dirty or (state.ui and state.ui.dirty) then
+  if state.dirty or ui_dirty then
     if state.busy then
       -- Throttle busy redraws to busy_redraw_min_interval_ms; `dirty`
-      -- stays set on skip so the next tick paints, and the non-busy
-      -- path below always paints the final frame.
-      local now = now_ms()
+      -- stays set on skip so the scheduler tick hook clamps the next
+      -- poll timeout to the remaining window instead of sleeping 50ms.
       local last = state.last_busy_paint_at
       if last == nil or now - last >= TUI_CONST.busy_redraw_min_interval_ms or now < last then
         state.last_busy_paint_at = now
@@ -6381,6 +6392,25 @@ function M.run(opts)
     psi.tui_set_tick_handler(function()
       tick(state)
     end)
+    chat.sched.set_tick_hook(function(req)
+      if type(req) ~= "table" or type(req.ms) ~= "number" or req.ms <= 1 or not state.busy then
+        return
+      end
+      local ui_dirty = state.layout_mode ~= chat.CHAT and state.ui and state.ui.dirty
+      if state.dirty or ui_dirty then
+        local last = state.last_busy_paint_at
+        local rem = 1
+        if last ~= nil then
+          local elapsed = now_ms() - last
+          if elapsed >= 0 then
+            rem = math.max(1, TUI_CONST.busy_redraw_min_interval_ms - elapsed)
+          end
+        end
+        if req.ms > rem then
+          req.ms = rem
+        end
+      end
+    end)
     psi.tui_set_tool_progress_handler(function(tool_call_id, chunk)
       observer_tool_progress(state, tool_call_id, chunk)
     end)
@@ -6458,6 +6488,7 @@ function M.run(opts)
   end, debug.traceback)
 
   psi.tui_set_tick_handler(nil)
+  chat.sched.clear_tick_hook()
   psi.tui_set_tool_progress_handler(nil)
   runtime:shutdown()
   -- Teardown diagnostics still belong to the transcript. Close any mutable
