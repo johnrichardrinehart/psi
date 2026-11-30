@@ -578,15 +578,20 @@ function M.resolve_route(model)
   local ok, settings = pcall(require, "psi.settings_manager")
   if ok and settings then
     local configured_model = settings.get("defaults.model", nil)
-    if not model or model == "" then
-      local configured_spec, configured_id = split_model_ref(configured_model)
-      if configured_spec and M.provider_has_auth(configured_spec.name) then
-        return configured_spec, configured_id
-      end
+    local configured_spec, configured_id = split_model_ref(configured_model)
+    if
+      (not model or model == "")
+      and configured_spec
+      and M.provider_has_auth(configured_spec.name)
+    then
+      return configured_spec, configured_id
     end
     local configured_provider = settings.get("defaults.provider", nil)
     if providers[configured_provider] and M.provider_has_auth(configured_provider) then
       return providers[configured_provider], model
+    end
+    if configured_spec and M.provider_has_auth(configured_spec.name) then
+      return configured_spec, model
     end
   end
 

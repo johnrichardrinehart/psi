@@ -768,6 +768,21 @@ function M.compose_bar(text, width)
   return left .. string.rep(" ", gap) .. right
 end
 
+local function status_model_ref(arg)
+  local model = arg and arg.model or nil
+  if type(model) ~= "string" or model == "" then
+    return nil
+  end
+  local provider = arg.provider
+  if type(provider) == "string" and provider ~= "" then
+    local prefix = provider .. "/"
+    if model:sub(1, #prefix) ~= prefix then
+      return prefix .. model
+    end
+  end
+  return model
+end
+
 -- Format a pi-ish status line. `arg_json` is a JSON object emitted by
 -- the C TUI: {model=string, busy=bool, scroll=int}.
 -- Returns a single string with fields separated by two spaces.
@@ -779,7 +794,7 @@ function M.status_line(arg_json)
   -- restart. require() is resolved lazily to avoid a boot-time
   -- cycle (agent ↔ prompt ↔ tools ↔ tui).
   local ok, agent = pcall(require, "psi.agent_session")
-  local resolved = ok and agent.model_descriptor(arg.model)
+  local resolved = ok and agent.model_descriptor(status_model_ref(arg))
   local model = (resolved and resolved.id) or arg.model or "?"
   local context_window = tonumber(arg.context_window)
     or (resolved and tonumber(resolved.context_window))
@@ -827,7 +842,7 @@ end
 function M.status_bar(arg_json)
   local arg = type(arg_json) == "table" and arg_json or prelude.safe_json_decode(arg_json, {})
   local ok, agent = pcall(require, "psi.agent_session")
-  local resolved = ok and agent.model_descriptor(arg.model)
+  local resolved = ok and agent.model_descriptor(status_model_ref(arg))
   local model = (resolved and resolved.id) or arg.model or "no-model"
   local context_window = tonumber(arg.context_window)
     or (resolved and tonumber(resolved.context_window))

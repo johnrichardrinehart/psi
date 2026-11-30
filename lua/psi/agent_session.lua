@@ -139,7 +139,7 @@ end
 
 function M.effective_model(fallback)
   local resolved = M.model_descriptor(fallback)
-  return resolved and resolved.id
+  return resolved and (resolved.ref or resolved.id)
 end
 
 local function provider_env_thinking(model)

@@ -2289,7 +2289,8 @@ local function layout_rows(state)
     footer_extra_rows = 0
     if tui.has_footer_line_hooks ~= nil and tui.has_footer_line_hooks() then
       footer_extra_rows = #tui.footer_lines({
-        model = state.model and state.model.id or (state.opts and state.opts.model) or nil,
+        model = state.model and state.model.ref or (state.opts and state.opts.model) or nil,
+        provider = state.model and state.model.provider or nil,
         busy = not not state.busy,
         scroll = tonumber(state.scroll_offset) or 0,
       })
@@ -2591,7 +2592,7 @@ local function redraw(state)
   -- Build it before layout so the footer-line hooks run exactly once
   -- per redraw and layout_rows sees the stashed extra-row count.
   local status_arg = {
-    model = state.model and state.model.id or state.opts.model,
+    model = state.model and state.model.ref or state.opts.model,
     provider = state.model and state.model.provider or nil,
     context_window = state.model and state.model.context_window or nil,
     thinking_level = agent.thinking_level_for(
@@ -2868,7 +2869,7 @@ function chat.redraw(state)
   end
 
   local status_arg = {
-    model = state.model and state.model.id or state.opts.model,
+    model = state.model and state.model.ref or state.opts.model,
     provider = state.model and state.model.provider or nil,
     context_window = state.model and state.model.context_window or nil,
     thinking_level = agent.thinking_level_for(
