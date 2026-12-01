@@ -12,6 +12,7 @@ local markdown = require("psi.markdown")
 local startup = require("psi.tui_startup")
 ansi.enabled = true
 ansi.color_enabled = true
+ansi.color_mode = "truecolor"
 assert(theme.current_name() == "dark")
 assert(startup.render():find("\27[1;38;2;138;190;183mpsi", 1, true))
 assert(startup.render():find("\27[38;2;102;102;102mEsc", 1, true))

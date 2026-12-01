@@ -1024,7 +1024,7 @@ def t_tui_busy_status(psi: Psi):
         + 'ansi.enabled = (psi.runtime_info() or {}).ansi ~= false\n'
         + 'ansi.color_enabled = true\n'
         + 'return require("psi.tui_status").render_busy_status("working", 2, 4, 5)',
-        env_extra={"PSI_ANSI": "1", "PSI_COLOR": "1"},
+        env_extra={"PSI_ANSI": "1", "PSI_COLOR": "1", "COLORTERM": "truecolor"},
     ).stdout.rstrip("\n")
     plain = re.sub(r"\x1b\[[0-9;]*m", "", out)
     assert_equals(
@@ -1828,7 +1828,12 @@ def t_tui_input_box_background(psi: Psi):
     raw = run_pty(
         [psi.binary, "--tui", "--model", "anthropic/claude-opus-4-8", "--thinking", "medium"],
         [(b"", 0.5), (b"/quit\r", 1.0)],
-        env_extra={"NO_COLOR": "", "TERM": "xterm-256color", "XDG_STATE_HOME": str(state)},
+        env_extra={
+            "NO_COLOR": "",
+            "TERM": "xterm-256color",
+            "COLORTERM": "truecolor",
+            "XDG_STATE_HOME": str(state),
+        },
         idle_drain=1.0,
     )
     raw.assert_clean_exit()
@@ -1848,6 +1853,31 @@ def t_tui_input_box_background(psi: Psi):
                               "input box should not paint a filled background")
     assert_bytes_contains(raw, b"\x1b[38;2;129;162;190m",
                           "thinking-level input border color did not reach rendered output")
+
+
+@test("mode/tui_256color_downgrade", requires=('tui', 'color'))
+def t_tui_256color_downgrade(psi: Psi):
+    state = psi.tmp / "state-tui-256color"
+    raw = run_pty(
+        [psi.binary, "--tui", "--model", "anthropic/claude-opus-4-8", "--thinking", "medium"],
+        [(b"", 0.5), (b"/quit\r", 1.0)],
+        env_extra={
+            "NO_COLOR": "",
+            "TERM": "tmux-256color",
+            "RMUX": "/tmp/rmux-0/default,1,0",
+            "TERM_PROGRAM": "rmux",
+            "COLORTERM": None,
+            "XDG_STATE_HOME": str(state),
+        },
+        idle_drain=1.0,
+    )
+    raw.assert_clean_exit()
+    assert_bytes_contains(raw, b"\x1b[38;5;",
+                          "256-color terminal should receive downgraded 38;5; palette codes")
+    assert_bytes_not_contains(raw, b"\x1b[38;2;",
+                              "256-color terminal must not receive raw 24-bit foreground codes")
+    assert_bytes_not_contains(raw, b"\x1b[48;2;",
+                              "256-color terminal must not receive raw 24-bit background codes")
 
 @test("mode/tui_bracketed_paste", requires=('tui',))
 def t_tui_bracketed_paste(psi: Psi):

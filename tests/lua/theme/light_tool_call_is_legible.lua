@@ -11,6 +11,7 @@ local te = require("psi.tui_components.tool_execution")
 
 ansi.enabled = true
 ansi.color_enabled = true
+ansi.color_mode = "truecolor"
 theme.use("pi-light")
 
 local call = te.render_call("bash", { command = "ls -la" })

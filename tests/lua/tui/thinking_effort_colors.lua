@@ -6,6 +6,7 @@ local ansi = require("psi.ansi")
 local theme = require("psi.theme")
 ansi.enabled = true
 ansi.color_enabled = true
+ansi.color_mode = "truecolor"
 local levels = { "off", "minimal", "low", "medium", "high", "xhigh", "max" }
 local seen = {}
 local all_colored = true

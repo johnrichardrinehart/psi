@@ -7,6 +7,7 @@ local rt = require("psi.tui_runtime")
 
 ansi.enabled = true
 ansi.color_enabled = true
+ansi.color_mode = "truecolor"
 
 local out = rt._debug_completed_write_tool_block()
 local plain = text.strip_ansi(out)

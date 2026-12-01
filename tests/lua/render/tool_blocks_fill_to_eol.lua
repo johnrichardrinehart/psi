@@ -7,6 +7,7 @@ local text = require("psi.tui_text")
 
 ansi.enabled = true
 ansi.color_enabled = true
+ansi.color_mode = "truecolor"
 
 local out = render.render_tool_call({
   id = "toolu_fill",

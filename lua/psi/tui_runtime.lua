@@ -615,6 +615,7 @@ local function detect_tui_capabilities()
   return {
     ansi = ansi_ok,
     color = color_ok,
+    color_mode = ansi.detect_color_mode(),
     raw_ansi = raw_ansi_ok,
     unicode = unicode_ok,
     term = term,
@@ -1034,6 +1035,7 @@ local function new_state(opts, runtime)
   local caps = detect_tui_capabilities()
   ansi.enabled = caps.ansi
   ansi.color_enabled = caps.color
+  ansi.color_mode = caps.color_mode
   local state = {
     opts = opts,
     runtime = runtime,

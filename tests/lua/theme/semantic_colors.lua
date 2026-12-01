@@ -6,6 +6,7 @@ local theme = require("psi.theme")
 local md = require("psi.markdown")
 ansi.enabled = true
 ansi.color_enabled = true
+ansi.color_mode = "truecolor"
 local out = {}
 for _, spec in ipairs({
   { "pi-dark", "129;162;190", "181;189;104", "181;189;104" },

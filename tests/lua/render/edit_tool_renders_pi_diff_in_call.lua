@@ -10,6 +10,7 @@ local tools = require("psi.tools")
 
 ansi.enabled = true
 ansi.color_enabled = true
+ansi.color_mode = "truecolor"
 
 local path = TMP .. "/edit.txt"
 local input = {
