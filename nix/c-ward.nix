@@ -1,6 +1,7 @@
-{ lib
-, rustPlatform
-, fetchCrate
+{
+  lib,
+  rustPlatform,
+  fetchCrate,
 }:
 
 rustPlatform.buildRustPackage rec {
@@ -37,7 +38,11 @@ rustPlatform.buildRustPackage rec {
   meta = {
     description = "Implementation of the libc ABI written in Rust";
     homepage = "https://github.com/sunfishcode/c-ward";
-    license = with lib.licenses; [ asl20 mit llvm-exception ];
+    license = with lib.licenses; [
+      asl20
+      mit
+      llvm-exception
+    ];
     platforms = lib.platforms.linux;
   };
 }

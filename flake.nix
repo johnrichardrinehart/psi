@@ -1,47 +1,125 @@
 {
-  description = "psi coding agent";
+  description = "psi coding agent (Modern C++23 + Clang Cross-TU Full LTO + libghostty-vt)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-
-    # Cosmopolitan cross-compiler set (siraben/cosmopkgs). Provides:
-    #   - pkgs.cosmocc
-    #   - pkgsCosmo       — single-arch cross stdenv (host's native arch)
-    #   - pkgsCosmoFat    — fat APE cross stdenv (x86_64 + aarch64)
-    #   - pkgsCosmoAarch64
-    nixpkgs-cosmo.url = "github:siraben/nixpkgs/siraben/cosmopkgs";
-
-    filnix.url = "github:mbrock/filnix";
-    sbomnix.url = "github:tiiuae/sbomnix";
-    sirabenOverlay.url = "github:siraben/overlay";
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-cosmo, filnix, sbomnix, sirabenOverlay }:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      treefmt-nix,
+    }:
     let
-      eachDefaultSystem = f:
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
+
+      eachDefaultSystem =
+        f:
         let
-          systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
           bySystem = nixpkgs.lib.genAttrs systems f;
         in
-          nixpkgs.lib.foldl' nixpkgs.lib.recursiveUpdate { }
-            (map (system:
-              nixpkgs.lib.mapAttrs (_: value: { ${system} = value; }) bySystem.${system}
-            ) systems);
+        nixpkgs.lib.foldl' nixpkgs.lib.recursiveUpdate { } (
+          map (system: nixpkgs.lib.mapAttrs (_: value: { ${system} = value; }) bySystem.${system}) systems
+        );
     in
-    eachDefaultSystem (system:
+    eachDefaultSystem (
+      system:
       let
+        pkgs = import nixpkgs { inherit system; };
         inherit (pkgs) lib;
+        isLinux = pkgs.stdenv.hostPlatform.isLinux;
 
-        pkgs = import nixpkgs {
-          inherit system;
-          config.allowUnfreePredicate = pkg:
-            builtins.elem (nixpkgs.lib.getName pkg) [ "compcert" ];
+        # ---- Formatting (treefmt-nix) ------------------------------------
+
+        treefmtEval = treefmt-nix.lib.evalModule pkgs {
+          projectRootFile = "flake.nix";
+          programs.clang-format.enable = true;
+          programs.nixfmt.enable = true;
         };
 
-        isLinux = pkgs.stdenv.hostPlatform.isLinux;
-        cosmoBase = if isLinux then import nixpkgs-cosmo { inherit system; } else null;
+        # ---- Clang + LLD Full LTO Stdenv ---------------------------------
 
-        # ---- Common metadata --------------------------------------------
+        mkLtoStdenv =
+          p:
+          p.stdenvAdapters.overrideCC p.llvmPackages.stdenv (
+            p.llvmPackages.stdenv.cc.override {
+              bintools = p.buildPackages.llvmPackages.bintools;
+            }
+          );
+
+        # ---- curl with mbedTLS (lazily dlopen'd at runtime) --------------
+
+        mbedtlsLibOnly =
+          p:
+          p.mbedtls.overrideAttrs (old: {
+            cmakeFlags = (old.cmakeFlags or [ ]) ++ [
+              "-DENABLE_PROGRAMS=OFF"
+              "-DENABLE_TESTING=OFF"
+            ];
+            postConfigure = "";
+          });
+
+        curlWithMbedtls =
+          p:
+          let
+            mbedtls = mbedtlsLibOnly p;
+          in
+          (p.curl.override {
+            brotliSupport = false;
+            http2Support = false;
+            opensslSupport = false;
+            idnSupport = false;
+            http3Support = false;
+            pslSupport = false;
+            scpSupport = false;
+            gssSupport = false;
+            zstdSupport = false;
+          }).overrideAttrs
+            (old: {
+              configureFlags = p.lib.remove "--without-ssl" old.configureFlags ++ [
+                "--with-mbedtls=${p.lib.getDev mbedtls}"
+                "--with-ca-bundle=${p.cacert}/etc/ssl/certs/ca-bundle.crt"
+              ];
+              propagatedBuildInputs = old.propagatedBuildInputs ++ [ mbedtls ];
+              nativeCheckInputs = p.lib.remove p.openssl (old.nativeCheckInputs or [ ]);
+            });
+
+        # ---- libghostty-vt (static, ReleaseFast + SIMD) ------------------
+
+        libghosttyVtNative = pkgs.libghostty-vt;
+
+        # Zig cross-compiles natively on the build host, so overriding
+        # pkgs.libghostty-vt works identically on x86_64-linux AND aarch64-linux
+        # while always enforcing exact Cortex-A53 flags (no crypto, no -march=native).
+        libghosttyVtUz801 = pkgs.libghostty-vt.overrideAttrs (
+          finalAttrs: _prevAttrs: {
+            pname = "libghostty-vt-uz801";
+            dontStrip = true;
+            zigBuildFlags = [
+              "--system"
+              "${finalAttrs.deps}"
+              "-Dlib-version-string=${finalAttrs.version}"
+              "-Dtarget=aarch64-linux-gnu"
+              "-Dcpu=cortex_a53+crc-crypto"
+              "-Doptimize=ReleaseFast"
+              "-Dapp-runtime=none"
+              "-Demit-lib-vt=true"
+              "-Dsimd=true"
+            ];
+          }
+        );
+
+        # ---- Common metadata ---------------------------------------------
 
         psiMeta = {
           description = "psi coding agent";
@@ -52,647 +130,478 @@
           mainProgram = "psi";
         };
 
-        isX86_64Linux = system == "x86_64-linux";
+        # ---- Deterministic offline PGO training script -------------------
 
-        # ---- curl with mbedTLS ------------------------------------------
+        pgoTrainLua = ''
+          local ok_ver = psi.version()
+          assert(type(ok_ver) == "string")
+          local info = psi.runtime_info()
+          assert(info["ghostty-vt"] == true)
 
-        mbedtlsLibOnly = p: p.mbedtls.overrideAttrs (old: {
-          cmakeFlags = (old.cmakeFlags or []) ++ [
-            "-DENABLE_PROGRAMS=OFF"
-            "-DENABLE_TESTING=OFF"
-          ];
-          postConfigure = "";
-        });
+          -- 1. JSON encode / decode / preserve / session index
+          local obj = {
+            type = "message",
+            timestamp = "2026-12-02T12:00:00Z",
+            id = "sess-pgo-0001",
+            role = "assistant",
+            content = {
+              { type = "text", text = "Hello \"world\"\nLine 2\twith\\escapes and unicode: 界 🚀 क्ष" },
+              { type = "tool_use", id = "call_1", name = "read", input = { path = "src/lua/vm.cpp", offset = 0, limit = 100 } },
+            },
+            usage = { input_tokens = 12345, output_tokens = 678, cache_read = 9000, cost = 0.0125 },
+            flags = { true, false, psi.json_null },
+          }
+          local encoded = ""
+          for i = 1, 250 do
+            obj.usage.output_tokens = i
+            encoded = psi.json_encode(obj)
+            local dec = psi.json_decode(encoded)
+            assert(dec.type == "message")
+            local dec_p = psi.json_decode(encoded, true)
+            assert(dec_p.timestamp == "2026-12-02T12:00:00Z")
+            local ok, typ, ts = psi._json_session_index(encoded)
+            assert(ok and typ == "message" and ts == "2026-12-02T12:00:00Z")
+          end
 
-        curlWithMbedtls = p: let
-          mbedtls = mbedtlsLibOnly p;
-        in (p.curl.override {
-          brotliSupport = false;
-          http2Support = false;
-          opensslSupport = false;
-          idnSupport = false;
-          http3Support = false; # mbedTLS does not support curl's QUIC backend.
-          pslSupport = false;
-          scpSupport = false;   # libssh2 pulls OpenSSL back into the closure.
-          gssSupport = false;   # Kerberos pulls OpenSSL back into the closure.
-          zstdSupport = false;
-        }).overrideAttrs (old: {
-          configureFlags = p.lib.remove "--without-ssl" old.configureFlags
-            ++ [
-              "--with-mbedtls=${p.lib.getDev mbedtls}"
-              "--with-ca-bundle=${p.cacert}/etc/ssl/certs/ca-bundle.crt"
-            ];
-          propagatedBuildInputs = old.propagatedBuildInputs ++ [ mbedtls ];
-          nativeCheckInputs = p.lib.remove p.openssl (old.nativeCheckInputs or []);
-        });
+          -- 2. TUI text width, strip ANSI, pad, byte index, wrap (SGR ;/: + OSC 8 + UTF-8)
+          local samples = {
+            "Plain ASCII line with enough words to exercise NEON/SSE2 fast paths across several 16-byte chunks.",
+            "\27[38;2;120;200;255m\27[4:3mColored curly-underlined\27[4:0m text with \27]8;;https://example.com\7hyperlink\27]8;;\7 and resets\27[0m.",
+            "Mixed UTF-8: café résumé 日本語テスト 👩‍💻 🇺🇸 क्ष क्ष्ण \27[1;31mbold red\27[0m tail.",
+          }
+          for _ = 1, 150 do
+            for _, s in ipairs(samples) do
+              local w = psi.tui_text_visible_width(s)
+              local stripped = psi.tui_text_strip_ansi(s)
+              assert(#stripped > 0 and w > 0)
+              local idx = psi.tui_text_byte_index_for_width(s, 24)
+              assert(idx > 0)
+              local padded = psi.tui_text_pad_line(s, 100)
+              assert(#padded >= #s)
+              local wrapped = psi.tui_text_wrap_ansi(s, 36)
+              assert(#wrapped >= 1)
+              local wrapped_p = psi.tui_text_wrap_ansi(s, 36, { preserve_whitespace = true })
+              assert(#wrapped_p >= 1)
+            end
+          end
 
-        luaFor = p: p.lua5_5;
-        staticLuaFor = p: (p.lua5_5.override { staticOnly = true; }).overrideAttrs (old: {
-          postPatch = (old.postPatch or "") + ''
-            substituteInPlace src/luaconf.h \
-              --replace-fail "#define LUA_ROOT  \"$out/\"" \
-                             "#define LUA_ROOT  \"./\""
-          '';
-        });
+          -- 3. Markdown streaming
+          local md = psi.markdown.new_stream()
+          local md_chunk = "# Heading\n\nSome **bold** and `inline code` text.\n\n```lua\nlocal x = 42\nprint(x)\n```\n\n- item one\n- item two\n"
+          for _ = 1, 60 do
+            md:feed(md_chunk)
+            md:flush()
+          end
 
-        # ---- Shared dependency sets -------------------------------------
+          -- 4. Session append / save / load / token estimate
+          local tmp_dir = os.getenv("PSI_PGO_WORK")
+          local sess_path = tmp_dir .. "/pgo-session.jsonl"
+          psi.session_clear()
+          for i = 1, 40 do
+            psi.session.append_user("Question #" .. i .. " with some prompt content for token estimation.")
+            psi.session.append_assistant("Answer #" .. i .. " with detailed explanation and code.")
+          end
+          assert(psi.session_token_estimate_from(1) > 0)
+          assert(psi.session_keep_recent_by_tokens(200) > 0)
+          assert(psi.session.save(sess_path))
+          psi.session_clear()
+          assert(psi.session.load(sess_path))
+          assert(psi.session_message_count() >= 40)
 
-        buildDeps = { p, curlPkg ? curlWithMbedtls p, luaPkg ? luaFor p }: [
-          p.argtable
-          p.cjson
-          curlPkg
-          p.libedit
-          luaPkg
-          p.zlib
-        ];
-
-        buildTools = [ pkgs.gnumake pkgs.pkg-config ];
-
-        devShellHook = ''
-          export PSI_LUA_BOOT_FILE="$PWD/lua/boot.lua"
-          export HOST_CFLAGS_ZLIB="-I${pkgs.zlib.dev}/include"
-          export HOST_LIBS_ZLIB="-L${pkgs.zlib.out}/lib -lz"
+          -- 5. read_file_slice + ls tool (list_dir + file_type)
+          local big_path = tmp_dir .. "/big-lines.txt"
+          local lines = {}
+          for i = 1, 2000 do
+            lines[i] = string.format("line %04d: the quick brown fox jumps over the lazy dog", i)
+          end
+          assert(psi.file_write(big_path, table.concat(lines, "\n") .. "\n"))
+          for off = 0, 1800, 200 do
+            local sl = psi.read_file_slice(big_path, off, 120, 65536)
+            assert(sl and sl.total_lines == 2000)
+          end
+          local ls_res = psi.tool_call("ls", { path = tmp_dir })
+          assert(type(ls_res) == "table")
+          return "pgo-train-ok"
         '';
 
-        # ---- Helpers ----------------------------------------------------
+        # ---- Package builder (Clang + Cross-TU Full LTO + optional PGO) --
 
-        mkApp = { name, description, extraInputs ? [], text }: let
-          script = pkgs.writeShellApplication {
-            inherit name text;
-            runtimeInputs = buildTools ++ buildDeps { p = pkgs; } ++ extraInputs;
-          };
-        in {
-          type = "app";
-          program = "${script}/bin/${name}";
-          meta.description = description;
-        };
-
-        # ---- Package builder --------------------------------------------
-
-        mkPsi = { p, stdenv ? p.stdenv, static ? false, extraMakeFlags ? [],
-                   extraNativeBuildInputs ? [],
-                   deps ? buildDeps { inherit p; },
-                   hardeningDisable ? [],
-                   extraMeta ? {} }:
+        mkPsi =
+          {
+            p,
+            pname ? "psi",
+            ghosttyVt ? libghosttyVtNative,
+            targetCpuFlags ? "",
+            targetLdFlags ? "",
+            enablePgo ? true,
+            extraMeta ? { },
+          }:
           let
+            stdenv = mkLtoStdenv p;
             isCross = stdenv.buildPlatform != stdenv.hostPlatform;
-            hostCC = "${pkgs.stdenv.cc}/bin/cc";
+            canExec = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
+            doPgo = enablePgo && canExec;
+            curlPkg = curlWithMbedtls p;
+            hostStdenv = mkLtoStdenv pkgs;
+            hostCXX = "${hostStdenv.cc}/bin/clang++";
+            hostLuac = "${pkgs.lua5_5}/bin/luac";
+            luaPlatformFlag = if stdenv.hostPlatform.isDarwin then "-DLUA_USE_MACOSX" else "-DLUA_USE_LINUX";
+            libcurlSoName = if stdenv.hostPlatform.isDarwin then "libcurl.4.dylib" else "libcurl.so.4";
+            libcurlBakedPath = "${lib.getLib curlPkg}/lib/${libcurlSoName}";
             psiHelpers = p.callPackage ./nix/with-plugins.nix { };
+
             unwrapped = stdenv.mkDerivation (finalAttrs: {
-          pname = "psi";
-          version = "0.4.0";
-          src = ./.;
+              inherit pname;
+              version = "0.4.0";
+              src = ./.;
 
-          nativeBuildInputs = buildTools ++ extraNativeBuildInputs;
+              nativeBuildInputs = [
+                pkgs.gnumake
+                pkgs.pkg-config
+                pkgs.lua5_5
+                pkgs.llvmPackages.llvm
+              ];
 
-          # Build-platform deps for the embed helper.
-          depsBuildBuild = [ pkgs.stdenv.cc ] ++ lib.optionals isCross [ pkgs.zlib ];
+              depsBuildBuild = [ hostStdenv.cc ];
 
-          buildInputs = deps;
+              buildInputs = [
+                curlPkg
+                ghosttyVt
+              ];
 
-          enableParallelBuilding = true;
-          strictDeps = true;
-          inherit hardeningDisable;
+              enableParallelBuilding = true;
+              strictDeps = true;
 
-          makeFlags = [
-            "CC=${stdenv.cc.targetPrefix}cc"
-            "HOST_CC=${hostCC}"
-            "PKG_CONFIG=pkg-config"
-            "CA_BUNDLE_FILE=${p.cacert}/etc/ssl/certs/ca-bundle.crt"
-            "LUA_BOOT_FILE=$(out)/share/psi/boot.lua"
-          ]
-          ++ lib.optionals static [ "STATIC=1" ]
-          ++ extraMakeFlags;
+              # Strip everything in bin/ cleanly.
+              stripAllList = [ "bin" ];
 
-          installFlags = [ "PREFIX=$(out)" ];
+              # Keep libcurl path string intact and prevent Nix from stripping runtime refs.
+              buildPhase = ''
+                runHook preBuild
 
-          # Default nix strip on bin/ is --strip-debug, which leaves
-          # .symtab/.strtab intact (~300 KB on the static musl builds).
-          # --strip-all drops those too.
-          stripAllList = [ "bin" ];
+                lua_src_tar="${p.lua5_5.src}"
+                cc_bin="${stdenv.cc.targetPrefix}clang"
+                cxx_bin="${stdenv.cc.targetPrefix}clang++"
+                ar_bin="${pkgs.llvmPackages.llvm}/bin/llvm-ar"
+                ranlib_bin="${pkgs.llvmPackages.llvm}/bin/llvm-ranlib"
 
-          # Keep the host embed helper on build-platform zlib.
-          preBuild = lib.optionalString isCross ''
-            makeFlagsArray+=(
-              "HOST_CFLAGS_ZLIB=-I${pkgs.zlib.dev}/include"
-              "HOST_LIBS_ZLIB=-L${pkgs.zlib.out}/lib -lz"
-            )
-          '';
+                build_lua_lto() {
+                  local out_dir="$1"
+                  local extra_cflags="$2"
+                  rm -rf "$out_dir"
+                  mkdir -p "$out_dir"
+                  tar -xzf "$lua_src_tar" -C "$out_dir" --strip-components=1
+                  substituteInPlace "$out_dir/src/luaconf.h" \
+                    --replace-fail '#define LUA_ROOT	"/usr/local/"' \
+                                   '#define LUA_ROOT	"./"'
+                  make -C "$out_dir/src" -j"$NIX_BUILD_CORES" liblua.a \
+                    CC="$cc_bin -std=gnu99" \
+                    AR="$ar_bin rcu" \
+                    RANLIB="$ranlib_bin" \
+                    SYSCFLAGS="${luaPlatformFlag} -fPIC" \
+                    MYCFLAGS="-O3 -flto=full ${targetCpuFlags} $extra_cflags"
+                }
 
-          passthru = lib.optionalAttrs
-            (stdenv.buildPlatform.canExecute stdenv.hostPlatform)
-            {
-              tests = let
-                pkgPlugin = pkgs.runCommand "psi-test-pkg-plugin" { } ''
-                  mkdir -p "$out/share/psi/extensions/pkg_helper"
-                  cat > "$out/share/psi/extensions/pkg_helper/msg.lua" <<'EOF'
-                  return { greeting = "from-pkg-helper" }
-                  EOF
-                  cat > "$out/share/psi/extensions/pkg_plugin.lua" <<'EOF'
-                  local src = debug.getinfo(1, "S").source:match("^@(.*)$")
-                  local dir = src:match("^(.*)/[^/]+$")
-                  return function(psi)
-                    local msg = dofile(dir .. "/pkg_helper/msg.lua")
-                    psi._test_pkg_plugin = msg.greeting
-                  end
-                  EOF
-                '';
-                wrapped = ((psiHelpers.addWithPlugins finalAttrs.finalPackage).withPlugins [
-                  pkgPlugin
-                ]).withPlugins [ ./nix/test-plugin.lua ];
-                wrappedWithEnv = psiHelpers.wrapPsi {
-                  package = wrapped;
-                  modules = [ { extraEnv.PSI_TEST_MARKER = "module-env-ok"; } ];
+                common_make_flags=(
+                  "CXX=$cxx_bin"
+                  "HOST_CXX=${hostCXX}"
+                  "LUAC=${hostLuac}"
+                  "LTO=1"
+                  "PKG_CONFIG=pkg-config"
+                  "LUA_BOOT_FILE="
+                  "CA_BUNDLE_FILE=${p.cacert}/etc/ssl/certs/ca-bundle.crt"
+                  "LIBCURL_PATH=${libcurlBakedPath}"
+                  "PSI_CFLAGS_CURL=-I${lib.getDev curlPkg}/include"
+                  "PSI_LIBS_CURL="
+                  "PSI_CFLAGS_GHOSTTY_VT=-I${lib.getDev ghosttyVt}/include"
+                  "PSI_LIBS_GHOSTTY_VT=${lib.getDev ghosttyVt}/lib/libghostty-vt.a"
+                  "GIT_COMMIT=${self.shortRev or "dirty"}"
+                )
+
+                ${
+                  if doPgo then
+                    ''
+                      echo "=== PGO Stage 1: instrumented Clang Full LTO build (C++23 + Lua 5.5) ==="
+                      pgo_dir="$TMPDIR/pgo"
+                      mkdir -p "$pgo_dir/work" "$pgo_dir/home" "$pgo_dir/config" "$pgo_dir/state" "$pgo_dir/cache"
+
+                      build_lua_lto "$TMPDIR/lua-pgo1" "-fprofile-instr-generate"
+
+                      make -j"$NIX_BUILD_CORES" \
+                        "''${common_make_flags[@]}" \
+                        BUILD_DIR=build-pgo1 \
+                        "PSI_CFLAGS_LUA=-I$TMPDIR/lua-pgo1/src" \
+                        "PSI_LIBS_LUA=$TMPDIR/lua-pgo1/src/liblua.a" \
+                        "CXXFLAGS=-O3 -fprofile-instr-generate ${targetCpuFlags}" \
+                        "LDFLAGS=-fprofile-instr-generate ${targetLdFlags}"
+
+                      echo "=== PGO Training: offline deterministic workload ==="
+                      cat > "$pgo_dir/train.lua" <<'EOF_PGO_TRAIN'
+                      ${pgoTrainLua}
+                      EOF_PGO_TRAIN
+
+                      (
+                        export LLVM_PROFILE_FILE="$pgo_dir/psi-%p.profraw"
+                        export HOME="$pgo_dir/home"
+                        export XDG_CONFIG_HOME="$pgo_dir/config"
+                        export XDG_STATE_HOME="$pgo_dir/state"
+                        export XDG_CACHE_HOME="$pgo_dir/cache"
+                        export PSI_PGO_WORK="$pgo_dir/work"
+                        export TERM="xterm-256color"
+
+                        for _ in 1 2 3 4 5; do
+                          ./build-pgo1/psi --version >/dev/null
+                        done
+                        for _ in 1 2 3 4 5 6 7 8 9 10; do
+                          ./build-pgo1/psi --no-extensions --no-prompt-templates --no-context-files --no-trust \
+                            --eval 'return 1' >/dev/null
+                        done
+                        train_out="$(./build-pgo1/psi --no-extensions --no-prompt-templates --no-context-files --no-trust \
+                          --eval "return dofile('$pgo_dir/train.lua')")"
+                        test "$train_out" = "pgo-train-ok"
+                      )
+
+                      llvm-profdata merge -o "$pgo_dir/psi.profdata" "$pgo_dir"/*.profraw
+
+                      echo "=== PGO Stage 2: profile-guided Clang Full LTO build (C++23 + Lua 5.5) ==="
+                      pgo_use_flags="-fprofile-instr-use=$pgo_dir/psi.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+                      build_lua_lto "$TMPDIR/lua-final" "$pgo_use_flags"
+
+                      make -j"$NIX_BUILD_CORES" \
+                        "''${common_make_flags[@]}" \
+                        BUILD_DIR=build \
+                        "PSI_CFLAGS_LUA=-I$TMPDIR/lua-final/src" \
+                        "PSI_LIBS_LUA=$TMPDIR/lua-final/src/liblua.a" \
+                        "CXXFLAGS=-O3 $pgo_use_flags ${targetCpuFlags}" \
+                        "LDFLAGS=${targetLdFlags}"
+                    ''
+                  else
+                    ''
+                      echo "=== Clang Full LTO build (C++23 + Lua 5.5) ==="
+                      build_lua_lto "$TMPDIR/lua-final" ""
+
+                      make -j"$NIX_BUILD_CORES" \
+                        "''${common_make_flags[@]}" \
+                        BUILD_DIR=build \
+                        "PSI_CFLAGS_LUA=-I$TMPDIR/lua-final/src" \
+                        "PSI_LIBS_LUA=$TMPDIR/lua-final/src/liblua.a" \
+                        "CXXFLAGS=-O3 ${targetCpuFlags}" \
+                        "LDFLAGS=${targetLdFlags}"
+                    ''
+                }
+
+                runHook postBuild
+              '';
+
+              installPhase = ''
+                runHook preInstall
+                install -d "$out/bin" "$out/include/psi" "$out/share/psi/psi" "$out/share/man/man1"
+                install -m 755 build/psi "$out/bin/psi"
+                install -m 644 include/psi/*.hpp "$out/include/psi/"
+                install -m 644 lua/boot.lua "$out/share/psi/boot.lua"
+                (cd lua && find psi -type d -exec install -d "$out/share/psi/{}" \;)
+                (cd lua && find psi -type f -name '*.lua' -exec install -m 644 {} "$out/share/psi/{}" \;)
+                install -m 644 psi.1 "$out/share/man/man1/psi.1"
+                runHook postInstall
+              '';
+
+              # Preserve curlPkg in runtime closure even though it is lazily dlopen'd.
+              disallowedReferences = [ ];
+
+              passthru =
+                lib.optionalAttrs canExec {
+                  tests =
+                    let
+                      pkgPlugin = pkgs.runCommand "psi-test-pkg-plugin" { } ''
+                        mkdir -p "$out/share/psi/extensions/pkg_helper"
+                        cat > "$out/share/psi/extensions/pkg_helper/msg.lua" <<'EOF'
+                        return { greeting = "from-pkg-helper" }
+                        EOF
+                        cat > "$out/share/psi/extensions/pkg_plugin.lua" <<'EOF'
+                        local src = debug.getinfo(1, "S").source:match("^@(.*)$")
+                        local dir = src:match("^(.*)/[^/]+$")
+                        return function(psi)
+                          local msg = dofile(dir .. "/pkg_helper/msg.lua")
+                          psi._test_pkg_plugin = msg.greeting
+                        end
+                        EOF
+                      '';
+                      wrapped =
+                        ((psiHelpers.addWithPlugins finalAttrs.finalPackage).withPlugins [
+                          pkgPlugin
+                        ]).withPlugins
+                          [ ./nix/test-plugin.lua ];
+                      wrappedWithEnv = psiHelpers.wrapPsi {
+                        package = wrapped;
+                        modules = [ { extraEnv.PSI_TEST_MARKER = "module-env-ok"; } ];
+                      };
+                    in
+                    {
+                      version = pkgs.runCommand "${finalAttrs.pname}-version" { } ''
+                        ${finalAttrs.finalPackage}/bin/psi --version > $out
+                      '';
+                      with-plugins = pkgs.runCommand "${finalAttrs.pname}-with-plugins-test" { } ''
+                        set -euo pipefail
+                        tmp="$(mktemp -d)"
+                        trap 'rm -rf "$tmp"' EXIT
+                        export HOME="$tmp/home"
+                        export XDG_CONFIG_HOME="$tmp/config"
+                        export XDG_STATE_HOME="$tmp/state"
+                        export XDG_CACHE_HOME="$tmp/cache"
+                        mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$tmp/user-ext"
+
+                        cat > "$tmp/user-ext/user_plugin.lua" <<'EOF'
+                        return function(psi)
+                          psi._test_user_plugin = "from-user"
+                        end
+                        EOF
+
+                        out1="$(${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(os.getenv("PSI_TEST_MARKER")) }, "|")')"
+                        test "$out1" = "from-pkg-helper|from-file|module-env-ok"
+
+                        out2="$(PSI_EXTENSIONS_DIR="$tmp/user-ext" ${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(psi._test_user_plugin) }, "|")')"
+                        test "$out2" = "from-pkg-helper|from-file|from-user"
+
+                        out3="$(${wrappedWithEnv}/bin/psi --no-extensions --eval 'return tostring(psi._test_pkg_plugin) .. "|" .. tostring(psi._test_file_plugin)')"
+                        test "$out3" = "nil|nil"
+
+                        printf '%s\n%s\n%s\n' "$out1" "$out2" "$out3" > "$out"
+                      '';
+                    };
+                }
+                // {
+                  inherit isCross doPgo;
                 };
-              in {
-                version = pkgs.runCommand "${finalAttrs.pname}-version" { } ''
-                  ${finalAttrs.finalPackage}/bin/psi --version > $out
-                '';
-                with-plugins = pkgs.runCommand "${finalAttrs.pname}-with-plugins-test" { } ''
-                  set -euo pipefail
-                  tmp="$(mktemp -d)"
-                  trap 'rm -rf "$tmp"' EXIT
-                  export HOME="$tmp/home"
-                  export XDG_CONFIG_HOME="$tmp/config"
-                  export XDG_STATE_HOME="$tmp/state"
-                  export XDG_CACHE_HOME="$tmp/cache"
-                  mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$tmp/user-ext"
 
-                  cat > "$tmp/user-ext/user_plugin.lua" <<'EOF'
-                  return function(psi)
-                    psi._test_user_plugin = "from-user"
-                  end
-                  EOF
-
-                  out1="$(${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(os.getenv("PSI_TEST_MARKER")) }, "|")')"
-                  test "$out1" = "from-pkg-helper|from-file|module-env-ok"
-
-                  out2="$(PSI_EXTENSIONS_DIR="$tmp/user-ext" ${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(psi._test_user_plugin) }, "|")')"
-                  test "$out2" = "from-pkg-helper|from-file|from-user"
-
-                  out3="$(${wrappedWithEnv}/bin/psi --no-extensions --eval 'return tostring(psi._test_pkg_plugin) .. "|" .. tostring(psi._test_file_plugin)')"
-                  test "$out3" = "nil|nil"
-
-                  printf '%s\n%s\n%s\n' "$out1" "$out2" "$out3" > "$out"
-                '';
-              };
-            };
-
-          postFixup = lib.optionalString static ''
-            rm -f "$out/nix-support/propagated-build-inputs"
-            rmdir --ignore-fail-on-non-empty "$out/nix-support" 2>/dev/null || true
-          '';
-
-          meta = psiMeta // extraMeta;
-        });
-          in psiHelpers.addWithPlugins unwrapped;
-
-        # ---- cosmocc helper ---------------------------------------------
-
-        mkCosmoVariant = { pkgsCosmo, stripDebug ? true }:
-          let
-            cosmoHardening = [ "fortify" "fortify3" "stackprotector" "pic" ];
-
-            mbedtlsPatched = pkgsCosmo.mbedtls.overrideAttrs (old: {
-              hardeningDisable = (old.hardeningDisable or []) ++ cosmoHardening;
-              env = (old.env or {}) // {
-                NIX_CFLAGS_COMPILE =
-                  (old.env.NIX_CFLAGS_COMPILE or "") + " -Wno-error";
-              };
-              cmakeFlags = (old.cmakeFlags or []) ++ [
-                "-DCMAKE_C_FLAGS=-Wno-error"
-                "-DENABLE_TESTING=OFF"
-                "-DENABLE_PROGRAMS=OFF"
-                "-DUSE_SHARED_MBEDTLS_LIBRARY=OFF"
-                "-DUSE_STATIC_MBEDTLS_LIBRARY=ON"
-              ];
-              postConfigure = "";
-            });
-
-            curlMbedtls = (pkgsCosmo.curl.override {
-              brotliSupport = false;
-              http2Support = false;
-              opensslSupport = false;
-              idnSupport = false;
-              http3Support = false;
-              pslSupport = false;
-              scpSupport = false;
-              gssSupport = false;
-              zstdSupport = false;
-            }).overrideAttrs (old: {
-              configureFlags = pkgsCosmo.lib.remove "--without-ssl" old.configureFlags
-                ++ [ "--with-mbedtls=${pkgsCosmo.lib.getDev mbedtlsPatched}" ];
-              propagatedBuildInputs = old.propagatedBuildInputs ++ [ mbedtlsPatched ];
-              nativeCheckInputs = pkgsCosmo.lib.remove pkgsCosmo.openssl
-                (old.nativeCheckInputs or []);
-              hardeningDisable = (old.hardeningDisable or []) ++ cosmoHardening;
-              env = (old.env or {}) // {
-                NIX_CFLAGS_COMPILE =
-                  (old.env.NIX_CFLAGS_COMPILE or "") + " -Wno-error";
-              };
-            });
-
-            cjsonPatched = pkgsCosmo.cjson.overrideAttrs (old: {
-              hardeningDisable = (old.hardeningDisable or []) ++ [ "stackprotector" ];
-              cmakeFlags = (old.cmakeFlags or []) ++ [
-                "-DENABLE_CJSON_TEST=OFF"
-                "-DENABLE_CUSTOM_COMPILER_FLAGS=OFF"
-              ];
+              meta = psiMeta // extraMeta;
             });
           in
-          pkgsCosmo.callPackage ./nix/psi-cosmocc.nix {
-            lua = staticLuaFor pkgsCosmo;
-            curl = curlMbedtls;
-            cacert = pkgsCosmo.cacert;
-            cjson = cjsonPatched;
-            openssl = null;
-            mbedtls = mbedtlsPatched;
-            buildCC = pkgs.stdenv.cc;
-            buildZlib = pkgs.zlib;
-            inherit stripDebug;
-          };
+          psiHelpers.addWithPlugins unwrapped;
 
-        # ---- Optional Linux-only variants -----------------------------
+        # ---- Yiming UZ801 target (MSM8916 Cortex-A53 r0p0, NO crypto) ----
+
+        uz801CpuFlags = "-mcpu=cortex-a53+crc+nocrypto -mtune=cortex-a53 -mfix-cortex-a53-835769";
+        uz801LdFlags = "-mcpu=cortex-a53+crc+nocrypto -Wl,--fix-cortex-a53-843419";
+
+        pkgsAarch64 = if system == "aarch64-linux" then pkgs else pkgs.pkgsCross.aarch64-multiplatform;
 
         linuxOnlyPackages = lib.optionalAttrs isLinux {
-          psi-static = let p = pkgs.pkgsStatic; in
-            mkPsi {
-              inherit p;
-              static = true;
-              deps = buildDeps { inherit p; luaPkg = staticLuaFor p; };
-              extraMeta = { platforms = [ "x86_64-linux" "aarch64-linux" ]; };
+          psi-uz801 = mkPsi {
+            p = pkgsAarch64;
+            pname = "psi-uz801";
+            ghosttyVt = libghosttyVtUz801;
+            targetCpuFlags = uz801CpuFlags;
+            targetLdFlags = uz801LdFlags;
+            enablePgo = true;
+            extraMeta = {
+              description = "psi coding agent tuned for Yiming UZ801 (ARM Cortex-A53 r0p0, nocrypto)";
+              platforms = [
+                "x86_64-linux"
+                "aarch64-linux"
+              ];
             };
-
-          psi-static-riscv64 =
-            let p = pkgs.pkgsCross.riscv64-musl.pkgsStatic; in
-            mkPsi {
-              inherit p;
-              static = true;
-              deps = buildDeps { inherit p; luaPkg = staticLuaFor p; };
-              extraMeta = { platforms = [ "riscv64-linux" ]; };
-            };
-
-          psi-cosmocc = mkCosmoVariant { pkgsCosmo = cosmoBase.pkgsCosmo; };
-          psi-cosmocc-fat = mkCosmoVariant {
-            pkgsCosmo = cosmoBase.pkgsCosmoFat;
-            stripDebug = false;
           };
         };
 
-        # ---- Optional x86-only variants -------------------------------
+        # ---- Native local dev build helper -------------------------------
 
-        x86OnlyPackages = lib.optionalAttrs isX86_64Linux (let
-          gcc46 = pkgs.wrapCCWith {
-            cc = pkgs.minimal-bootstrap.gcc46;
-            isGNU = true;
-          };
-          luaC89 = (luaFor pkgs).overrideAttrs (old: {
-            postPatch = (old.postPatch or "") + ''
-              substituteInPlace src/luaconf.h \
-                --replace-fail "#define LUA_C89_NUMBERS		0" \
-                               "#define LUA_C89_NUMBERS		1"
-            '';
-            postInstall = (old.postInstall or "") + ''
-              substituteInPlace "$out/lib/pkgconfig/lua.pc" \
-                --replace-fail "Cflags: -I$out/include" \
-                               "Cflags: -I$out/include -DLUA_C89_NUMBERS=1"
-              for pc in "$out"/lib/pkgconfig/lua*.pc; do
-                if [ "$(basename "$pc")" != lua.pc ]; then
-                  rm -f "$pc"
-                  ln -s lua.pc "$pc"
-                fi
-              done
-            '';
-          });
-        in {
-          psi-i686 = mkPsi {
-            p = pkgs.pkgsi686Linux;
-            extraMeta = { platforms = [ "i686-linux" "x86_64-linux" ]; };
-          };
+        devLtoStdenv = mkLtoStdenv pkgs;
+        devCurl = curlWithMbedtls pkgs;
 
-          psi-static-i686 =
-            let p = pkgs.pkgsi686Linux.pkgsStatic; in
-            mkPsi {
-              inherit p;
-              static = true;
-              deps = buildDeps { inherit p; luaPkg = staticLuaFor p; };
-              extraMeta = { platforms = [ "i686-linux" "x86_64-linux" ]; };
-            };
-
-          psi-tcc = mkPsi {
-            p = pkgs;
-            extraNativeBuildInputs = [ pkgs.gcc pkgs.tinycc ];
-            extraMakeFlags = [
-              "CC=tcc" "HOST_CC=cc"
-              "STRICT_CFLAGS="
-              "RPATH_LDFLAGS=$(LOCAL_RPATH_LDFLAGS)"
-            ];
-            extraMeta = { platforms = [ "x86_64-linux" "i686-linux" ]; };
-          };
-
-          psi-gcc46 = mkPsi {
-            p = pkgs;
-            deps = buildDeps { p = pkgs; luaPkg = luaC89; };
-            extraNativeBuildInputs = [ gcc46 ];
-            extraMakeFlags = [ "CC=${gcc46}/bin/cc" ];
-            hardeningDisable = [ "all" ];
-            extraMeta = { platforms = [ "x86_64-linux" ]; };
-          };
-
-          psi-compcert = mkPsi {
-            p = pkgs;
-            extraNativeBuildInputs = [ pkgs.gcc pkgs.compcert ];
-            extraMakeFlags = [ "CC=ccomp" "HOST_CC=cc" "STRICT_CFLAGS=" "DEPFLAGS=" ];
-            extraMeta = { platforms = [ "x86_64-linux" ]; };
-          };
-
-          psi-filc = psiFilc;
-        });
-
-        psiFilc = let
-          pkgsFilc = filnix.legacyPackages.${system}.pkgsFilc;
-          filcLua55 = pkgsFilc.lua5_4.overrideAttrs (old: {
-            version = "5.5.0";
-            src = pkgsFilc.fetchurl {
-              url = "https://www.lua.org/ftp/lua-5.5.0.tar.gz";
-              hash = "sha256-V8zDK7vQBcq3W8xSREBSU1r2kXiduiuQFtXFBkDWiz0=";
-            };
-            makeFlags = [
-              "INSTALL_TOP=$(out)" "INSTALL_MAN=$(out)/share/man/man1"
-              "R=5.5.0" "V=5.5" "PLAT=linux"
-              "CC=${pkgsFilc.stdenv.cc.targetPrefix}cc"
-              "RANLIB=${pkgsFilc.stdenv.cc.targetPrefix}ranlib"
-              "MYLIBS=" "LDFLAGS=-fPIC"
-            ];
-          });
-        in (mkPsi {
-          p = pkgsFilc;
-          deps = buildDeps {
-            p = pkgsFilc;
-            curlPkg = pkgsFilc.curl;
-            luaPkg = filcLua55;
-          };
-          extraNativeBuildInputs = [ pkgs.makeWrapper ];
-          extraMeta = { platforms = [ "x86_64-linux" ]; };
-        }).overrideAttrs (old: {
-          postFixup = (old.postFixup or "") + ''
-            wrapProgram $out/bin/psi \
-              --set SSL_CERT_FILE "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        psiBuildNative = pkgs.writeShellApplication {
+          name = "psi-build-native";
+          runtimeInputs = [
+            devLtoStdenv.cc
+            pkgs.gnumake
+            pkgs.pkg-config
+            pkgs.lua5_5
+          ];
+          text = ''
+            set -euo pipefail
+            exec make -j"$(nproc)" \
+              CXX="${devLtoStdenv.cc}/bin/clang++" \
+              HOST_CXX="${devLtoStdenv.cc}/bin/clang++" \
+              LUAC="${pkgs.lua5_5}/bin/luac" \
+              LTO=1 \
+              CXXFLAGS="-O3 -march=native" \
+              CA_BUNDLE_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" \
+              LIBCURL_PATH="${lib.getLib devCurl}/lib/libcurl${
+                if pkgs.stdenv.hostPlatform.isDarwin then ".4.dylib" else ".so.4"
+              }" \
+              PSI_CFLAGS_CURL="-I${lib.getDev devCurl}/include" \
+              PSI_LIBS_CURL="" \
+              PSI_CFLAGS_GHOSTTY_VT="-I${lib.getDev libghosttyVtNative}/include" \
+              PSI_LIBS_GHOSTTY_VT="${lib.getDev libghosttyVtNative}/lib/libghostty-vt.a" \
+              "$@"
           '';
-        });
+        };
+      in
+      {
+        formatter = treefmtEval.config.build.wrapper;
 
-      in {
-
-        # ---- Packages ---------------------------------------------------
+        checks = {
+          formatting = treefmtEval.config.build.check self;
+        };
 
         packages = {
           psi = mkPsi { p = pkgs; };
           default = self.packages.${system}.psi;
-          psi-gcc = self.packages.${system}.psi;
-          # c-ward 0.22.3's printf-compat still uses VaList::arg, removed by
-          # Rust 1.98. Reuse the already-pinned cosmo input's older native
-          # Rust toolchain until c-ward supports the new API.
-          c-ward = (if isLinux then cosmoBase else pkgs).callPackage ./nix/c-ward.nix {};
+        }
+        // linuxOnlyPackages;
 
-          psi-clang = mkPsi {
-            p = pkgs;
-            stdenv = pkgs.clangStdenv;
-          };
-        } // linuxOnlyPackages // x86OnlyPackages;
+        devShells.default = pkgs.mkShell.override { stdenv = devLtoStdenv; } {
+          packages = [
+            pkgs.gnumake
+            pkgs.pkg-config
+            pkgs.lua5_5
+            libghosttyVtNative
+            devCurl
+            pkgs.clang-tools
+            pkgs.llvmPackages.llvm
+            pkgs.nixfmt
+            pkgs.fd
+            pkgs.ripgrep
+            pkgs.stylua
+            pkgs.lua54Packages.luacheck
+            psiBuildNative
+            (pkgs.python3.withPackages (ps: [
+              ps.pexpect
+              ps.pyte
+              ps.pytest
+            ]))
+          ]
+          ++ lib.optionals isLinux [
+            pkgs.gdb
+            pkgs.valgrind
+          ];
 
-        # ---- Apps -------------------------------------------------------
-
-        apps = lib.optionalAttrs isLinux {
-          valgrind = let
-            vgScript = pkgs.writeShellApplication {
-              name = "psi-valgrind";
-              runtimeInputs = [
-                self.packages.${system}.default
-                pkgs.valgrind
-                pkgs.coreutils
-              ];
-              text = ''
-                exec ${./tests/valgrind.sh} "$@"
-              '';
-            };
-          in {
-            type = "app";
-            program = "${vgScript}/bin/psi-valgrind";
-            meta.description = "Run psi's valgrind harness";
-          };
-
-          analyze = mkApp {
-            name = "psi-analyze";
-            description = "Run psi C static analysis";
-            extraInputs = [ pkgs.cppcheck pkgs.gcc ];
-            text = ''
-              cd "''${PSI_SRC:-$PWD}"
-              echo "=== cppcheck ==="
-              make analyze-cppcheck
-              echo "=== gcc -fanalyzer ==="
-              make analyze-gcc
-            '';
-          };
-
-          check-docs = mkApp {
-            name = "psi-check-docs";
-            description = "Verify @generated:* doc regions match source";
-            extraInputs = [ pkgs.gcc pkgs.git ];
-            text = ''
-              cd "''${PSI_SRC:-$PWD}"
-              make check-docs
-            '';
-          };
-
-          scan-build = let
-            curl = curlWithMbedtls pkgs;
-            lua = luaFor pkgs;
-          in mkApp {
-            name = "psi-scan-build";
-            description = "Run Clang Static Analyzer";
-            extraInputs = [
-              pkgs.clang
-              pkgs.clang-tools
-              pkgs.gcc
-              pkgs.scan-build-py
-            ];
-            text = ''
-              cd "''${PSI_SRC:-$PWD}"
-              scan_cppflags=(
-                "-isystem" "$(${pkgs.gcc}/bin/gcc -print-file-name=include)"
-                "-isystem" "${pkgs.glibc.dev}/include"
-              )
-              make_args=(
-                "BUILD_DIR=''${SCAN_BUILD_BUILD_DIR:-build-scan-build}"
-                "analyze-scan-build"
-                "CPPFLAGS=''${scan_cppflags[*]}"
-                "PSI_CFLAGS_LUA=-I${lib.getDev lua}/include"
-                "PSI_LIBS_LUA=-L${lib.getLib lua}/lib -llua"
-                "PSI_CFLAGS_CJSON=-I${lib.getDev pkgs.cjson}/include -I${lib.getDev pkgs.cjson}/include/cjson"
-                "PSI_LIBS_CJSON=-L${lib.getLib pkgs.cjson}/lib -lcjson"
-                "PSI_CFLAGS_CURL=-I${lib.getDev curl}/include"
-                "PSI_LIBS_CURL=-L${lib.getLib curl}/lib -lcurl"
-                "PSI_CFLAGS_ZLIB=-I${lib.getDev pkgs.zlib}/include"
-                "PSI_LIBS_ZLIB=-L${lib.getLib pkgs.zlib}/lib -lz"
-                "PSI_CFLAGS_EDIT=-I${lib.getDev pkgs.libedit}/include -I${lib.getDev pkgs.libedit}/include/editline"
-                "PSI_LIBS_EDIT=-L${lib.getLib pkgs.libedit}/lib -ledit"
-                "PSI_CFLAGS_ARGTABLE=-I${lib.getDev pkgs.argtable}/include"
-                "PSI_LIBS_ARGTABLE=-L${lib.getLib pkgs.argtable}/lib -largtable3"
-                "HOST_CFLAGS_ZLIB=''${scan_cppflags[*]} -I${lib.getDev pkgs.zlib}/include"
-                "HOST_LIBS_ZLIB=-L${lib.getLib pkgs.zlib}/lib -lz"
-              )
-              make "''${make_args[@]}"
-            '';
-          };
-
-          lint = mkApp {
-            name = "psi-lint";
-            description = "Run psi Lua and C lint checks";
-            extraInputs = [
-              pkgs.cppcheck
-              pkgs.gcc
-              pkgs.stylua
-              pkgs.lua54Packages.luacheck
-            ];
-            text = ''
-              cd "''${PSI_SRC:-$PWD}"
-              echo "=== stylua ==="
-              stylua --check lua
-              echo "=== luacheck ==="
-              luacheck lua
-              echo "=== c analyze ==="
-              make analyze
-              echo "=== docs drift ==="
-              make check-docs
-            '';
-          };
-
-          infer = let
-            curl = curlWithMbedtls pkgs;
-            lua = luaFor pkgs;
-          in mkApp {
-            name = "psi-infer";
-            description = "Run Infer static analysis";
-            extraInputs = [
-              sirabenOverlay.packages.${system}.infer
-              pkgs.gcc
-            ];
-            text = ''
-              cd "''${PSI_SRC:-$PWD}"
-              build_dir="''${INFER_BUILD_DIR:-/tmp/psi-infer-build}"
-              results_dir="''${INFER_RESULTS_DIR:-/tmp/psi-infer-out}"
-              infer_cppflags=(
-                "-isystem" "$(${pkgs.gcc}/bin/gcc -print-file-name=include)"
-                "-isystem" "${pkgs.glibc.dev}/include"
-              )
-              make_args=(
-                "BUILD_DIR=$build_dir"
-                "analyze-infer"
-                "CPPFLAGS=''${infer_cppflags[*]}"
-                "PSI_CFLAGS_LUA=-I${lib.getDev lua}/include"
-                "PSI_LIBS_LUA=-L${lib.getLib lua}/lib -llua"
-                "PSI_CFLAGS_CJSON=-I${lib.getDev pkgs.cjson}/include -I${lib.getDev pkgs.cjson}/include/cjson"
-                "PSI_LIBS_CJSON=-L${lib.getLib pkgs.cjson}/lib -lcjson"
-                "PSI_CFLAGS_CURL=-I${lib.getDev curl}/include"
-                "PSI_LIBS_CURL=-L${lib.getLib curl}/lib -lcurl"
-                "PSI_CFLAGS_ZLIB=-I${lib.getDev pkgs.zlib}/include"
-                "PSI_LIBS_ZLIB=-L${lib.getLib pkgs.zlib}/lib -lz"
-                "PSI_CFLAGS_EDIT=-I${lib.getDev pkgs.libedit}/include -I${lib.getDev pkgs.libedit}/include/editline"
-                "PSI_LIBS_EDIT=-L${lib.getLib pkgs.libedit}/lib -ledit"
-                "PSI_CFLAGS_ARGTABLE=-I${lib.getDev pkgs.argtable}/include"
-                "PSI_LIBS_ARGTABLE=-L${lib.getLib pkgs.argtable}/lib -largtable3"
-                "HOST_CFLAGS_ZLIB=''${infer_cppflags[*]} -I${lib.getDev pkgs.zlib}/include"
-                "HOST_LIBS_ZLIB=-L${lib.getLib pkgs.zlib}/lib -lz"
-              )
-              rm -rf "$build_dir" "$results_dir"
-              mkdir -p "$build_dir"
-              infer run \
-                --fail-on-issue \
-                --cost \
-                --print-active-checkers \
-                --force-integration make \
-                --results-dir "$results_dir" \
-                -- make "''${make_args[@]}"
-            '';
-          };
-
-          cc-diversity = mkApp {
-            name = "psi-cc-diversity";
-            description = "Build psi with GCC, Clang, and TinyCC";
-            extraInputs = [ pkgs.gcc pkgs.clang pkgs.tinycc ];
-            text = ''
-              cd "''${PSI_SRC:-$PWD}"
-              rm -rf build-gcc build-clang build-tcc
-              make BUILD_DIR=build-gcc CC=gcc
-              make BUILD_DIR=build-clang CC=clang
-              make BUILD_DIR=build-tcc CC=tcc HOST_CC=cc STRICT_CFLAGS= "RPATH_LDFLAGS=\$(LOCAL_RPATH_LDFLAGS)"
-            '';
-          };
-
-          audit-sbom = mkApp {
-            name = "psi-audit-sbom";
-            description = "Generate and audit runtime SBOM artifacts";
-            extraInputs = [
-              pkgs.nix
-              pkgs.python3
-              sbomnix.packages.${system}.sbomnix
-            ];
-            text = ''
-              cd "''${PSI_SRC:-$PWD}"
-              exec python3 scripts/sbom-audit.py "$@"
-            '';
-          };
+          shellHook = ''
+            export PSI_LUA_BOOT_FILE="$PWD/lua/boot.lua"
+            export LIBCURL_PATH="${lib.getLib devCurl}/lib/libcurl${
+              if pkgs.stdenv.hostPlatform.isDarwin then ".4.dylib" else ".so.4"
+            }"
+            export PSI_CFLAGS_CURL="-I${lib.getDev devCurl}/include"
+            export PSI_LIBS_CURL=""
+            export PSI_CFLAGS_GHOSTTY_VT="-I${lib.getDev libghosttyVtNative}/include"
+            export PSI_LIBS_GHOSTTY_VT="${lib.getDev libghosttyVtNative}/lib/libghostty-vt.a"
+          '';
         };
-
-        # ---- Dev shells -------------------------------------------------
-
-        devShells = (lib.optionalAttrs isLinux {
-          compcert = pkgs.mkShell {
-            packages = buildTools ++ buildDeps { p = pkgs; } ++ [
-              pkgs.compcert
-              pkgs.gcc
-            ];
-            shellHook = devShellHook;
+      }
+    )
+    // {
+      lib = {
+        evalPsi =
+          {
+            pkgs,
+            package ? self.packages.${pkgs.stdenv.hostPlatform.system}.default,
+            modules ? [ ],
+          }:
+          (pkgs.callPackage ./nix/with-plugins.nix { }).evalPsi {
+            inherit package modules;
           };
-        }) // {
-          default = pkgs.mkShell {
-            packages = buildTools ++ buildDeps { p = pkgs; } ++ [
-              pkgs.clang
-              pkgs.clang-tools
-              pkgs.cppcheck
-              pkgs.fd
-              pkgs.lua54Packages.luacheck
-              (pkgs.python3.withPackages (ps: [
-                ps.pexpect
-                ps.pyte
-                ps.pytest
-              ]))
-              pkgs.ripgrep
-              pkgs.stylua
-            ] ++ lib.optionals isLinux [
-              pkgs.gdb
-              pkgs.tinycc
-              pkgs.valgrind
-            ];
-            shellHook = devShellHook;
-          };
-        };
-      }) // {
-        lib = {
-          evalPsi =
-            {
-              pkgs,
-              package ? self.packages.${pkgs.stdenv.hostPlatform.system}.default,
-              modules ? [ ],
-            }:
-            (pkgs.callPackage ./nix/with-plugins.nix { }).evalPsi {
-              inherit package modules;
-            };
-          wrapPsi =
-            args:
-            (self.lib.evalPsi args).config.wrapper;
-        };
-        nixosModules.default = import ./nix/modules/nixos.nix { inherit self; };
-        homeManagerModules.default = import ./nix/modules/home-manager.nix { inherit self; };
+        wrapPsi = args: (self.lib.evalPsi args).config.wrapper;
       };
+      nixosModules.default = import ./nix/modules/nixos.nix { inherit self; };
+      homeManagerModules.default = import ./nix/modules/home-manager.nix { inherit self; };
+    };
 }
