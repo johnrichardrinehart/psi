@@ -201,6 +201,8 @@ pub unsafe fn lua_get_field_str(L: *mut lua_State, idx: c_int, key: &CStr) -> c_
     unsafe { lua_getfield(L, idx, key.as_ptr()) }
 }
 
+#[cold]
+#[inline(never)]
 pub unsafe fn lua_raise_error(L: *mut lua_State, msg: &str) -> ! {
     unsafe {
         lua_push_str(L, msg);
@@ -273,6 +275,20 @@ pub unsafe fn lua_load_buffer(L: *mut lua_State, bytes: &[u8], name: &str) -> c_
             bytes.len(),
             cname.as_ptr(),
             ptr::null(),
+        )
+    }
+}
+
+#[inline]
+pub unsafe fn lua_load_bytecode(L: *mut lua_State, bytes: &[u8], name: &str) -> c_int {
+    let cname = CString::new(name).unwrap_or_else(|_| CString::new("=chunk").unwrap());
+    unsafe {
+        luaL_loadbufferx(
+            L,
+            bytes.as_ptr() as *const c_char,
+            bytes.len(),
+            cname.as_ptr(),
+            c"b".as_ptr(),
         )
     }
 }

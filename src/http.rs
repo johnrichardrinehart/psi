@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const PSI_CA_BUNDLE_FILE: &str = env!("PSI_CA_BUNDLE_FILE");
+const PSI_LIBCURL_PATH: &str = env!("PSI_LIBCURL_PATH");
 
 const HTTP_BUFFERED_MAX_BYTES: usize = 16 * 1024 * 1024;
 const HTTP_STREAM_TOTAL_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -30,6 +31,7 @@ const CURLSHE_OK: c_int = 0;
 const CURLSHOPT_SHARE: c_int = 1;
 const CURLSHOPT_LOCKFUNC: c_int = 3;
 const CURLSHOPT_UNLOCKFUNC: c_int = 4;
+const CURLSHOPT_USERDATA: c_int = 5;
 const CURL_LOCK_DATA_SSL_SESSION: c_int = 4;
 const CURL_LOCK_DATA_CONNECT: c_int = 5;
 const CURL_LOCK_DATA_LAST: usize = 8;
@@ -61,27 +63,106 @@ type XferInfoFn = unsafe extern "C" fn(*mut c_void, i64, i64, i64, i64) -> c_int
 type ShareLockFn = unsafe extern "C" fn(*mut c_void, c_int, c_int, *mut c_void);
 type ShareUnlockFn = unsafe extern "C" fn(*mut c_void, c_int, *mut c_void);
 
-unsafe extern "C" {
-    fn curl_global_init(flags: c_long) -> c_int;
-    fn curl_easy_init() -> *mut c_void;
-    fn curl_easy_cleanup(curl: *mut c_void);
-    fn curl_easy_perform(curl: *mut c_void) -> c_int;
-    fn curl_easy_strerror(code: c_int) -> *const c_char;
-    fn curl_easy_setopt(curl: *mut c_void, option: c_int, ...) -> c_int;
-    fn curl_easy_getinfo(curl: *mut c_void, info: c_int, ...) -> c_int;
-    fn curl_slist_append(list: *mut c_void, string: *const c_char) -> *mut c_void;
-    fn curl_slist_free_all(list: *mut c_void);
-    fn curl_share_init() -> *mut c_void;
-    fn curl_share_cleanup(share: *mut c_void) -> c_int;
-    fn curl_share_setopt(share: *mut c_void, option: c_int, ...) -> c_int;
+type CurlGlobalInitFn = unsafe extern "C" fn(c_long) -> c_int;
+type CurlEasyInitFn = unsafe extern "C" fn() -> *mut c_void;
+type CurlEasyCleanupFn = unsafe extern "C" fn(*mut c_void);
+type CurlEasyPerformFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CurlEasyStrerrorFn = unsafe extern "C" fn(c_int) -> *const c_char;
+type CurlEasySetoptFn = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+type CurlEasyGetinfoFn = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+type CurlSlistAppendFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
+type CurlSlistFreeAllFn = unsafe extern "C" fn(*mut c_void);
+type CurlShareInitFn = unsafe extern "C" fn() -> *mut c_void;
+type CurlShareCleanupFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CurlShareSetoptFn = unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int;
+
+#[derive(Clone, Copy)]
+struct CurlApi {
+    global_init: CurlGlobalInitFn,
+    easy_init: CurlEasyInitFn,
+    easy_cleanup: CurlEasyCleanupFn,
+    easy_perform: CurlEasyPerformFn,
+    easy_strerror: CurlEasyStrerrorFn,
+    easy_setopt: CurlEasySetoptFn,
+    easy_getinfo: CurlEasyGetinfoFn,
+    slist_append: CurlSlistAppendFn,
+    slist_free_all: CurlSlistFreeAllFn,
+    share_init: CurlShareInitFn,
+    share_cleanup: CurlShareCleanupFn,
+    share_setopt: CurlShareSetoptFn,
 }
 
-struct ShareState {
-    handle: usize, // CURLSH* stored as usize for Sync
+struct CurlRuntime {
+    api: CurlApi,
+    share: usize, // CURLSH* stored as usize for Sync
 }
 
-static CURL_INIT: OnceLock<Result<ShareState, ()>> = OnceLock::new();
+static CURL_RUNTIME: OnceLock<Result<CurlRuntime, String>> = OnceLock::new();
 static CA_BUNDLE_PATH: OnceLock<Option<CString>> = OnceLock::new();
+
+#[cold]
+unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &CStr) -> Result<T, String> {
+    let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    if sym.is_null() {
+        return Err(format!("libcurl missing symbol {}", name.to_string_lossy()));
+    }
+    Ok(unsafe { std::mem::transmute_copy(&sym) })
+}
+
+#[cold]
+fn dlopen_libcurl() -> Result<CurlApi, String> {
+    let mut candidates: Vec<&str> = Vec::with_capacity(3);
+    if !PSI_LIBCURL_PATH.is_empty() {
+        candidates.push(PSI_LIBCURL_PATH);
+    }
+    #[cfg(target_os = "macos")]
+    candidates.push("libcurl.4.dylib");
+    #[cfg(not(target_os = "macos"))]
+    candidates.push("libcurl.so.4");
+
+    let mut handle: *mut c_void = ptr::null_mut();
+    let mut last_err = String::new();
+    for path in candidates {
+        let Ok(cpath) = CString::new(path) else {
+            continue;
+        };
+        let h = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if !h.is_null() {
+            handle = h;
+            break;
+        }
+        let err_ptr = unsafe { libc::dlerror() };
+        if !err_ptr.is_null() {
+            last_err = unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    if handle.is_null() {
+        return Err(if last_err.is_empty() {
+            format!("failed to dlopen libcurl ({PSI_LIBCURL_PATH})")
+        } else {
+            format!("failed to dlopen libcurl: {last_err}")
+        });
+    }
+
+    unsafe {
+        Ok(CurlApi {
+            global_init: load_sym(handle, c"curl_global_init")?,
+            easy_init: load_sym(handle, c"curl_easy_init")?,
+            easy_cleanup: load_sym(handle, c"curl_easy_cleanup")?,
+            easy_perform: load_sym(handle, c"curl_easy_perform")?,
+            easy_strerror: load_sym(handle, c"curl_easy_strerror")?,
+            easy_setopt: load_sym(handle, c"curl_easy_setopt")?,
+            easy_getinfo: load_sym(handle, c"curl_easy_getinfo")?,
+            slist_append: load_sym(handle, c"curl_slist_append")?,
+            slist_free_all: load_sym(handle, c"curl_slist_free_all")?,
+            share_init: load_sym(handle, c"curl_share_init")?,
+            share_cleanup: load_sym(handle, c"curl_share_cleanup")?,
+            share_setopt: load_sym(handle, c"curl_share_setopt")?,
+        })
+    }
+}
 
 unsafe extern "C" fn share_lock_cb(
     _handle: *mut c_void,
@@ -106,50 +187,57 @@ unsafe extern "C" fn share_unlock_cb(_handle: *mut c_void, data: c_int, userptr:
     }
 }
 
-fn ensure_curl_init() -> Result<*mut c_void, ()> {
-    let state = CURL_INIT.get_or_init(|| unsafe {
-        if curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK {
-            return Err(());
-        }
-        let mut locks: [libc::pthread_mutex_t; CURL_LOCK_DATA_LAST] =
-            [libc::PTHREAD_MUTEX_INITIALIZER; CURL_LOCK_DATA_LAST];
-        for lock in &mut locks {
-            let _ = libc::pthread_mutex_init(lock, ptr::null());
-        }
-        // Keep handle=0 first; we only wire lock userdata via a boxed leaked array so address is stable.
-        let boxed = Box::new(locks);
-        let locks_ptr = Box::into_raw(boxed) as *mut libc::pthread_mutex_t;
-        let share = curl_share_init();
-        let handle = if !share.is_null() {
-            let ok = curl_share_setopt(share, CURLSHOPT_LOCKFUNC, share_lock_cb as ShareLockFn)
-                == CURLSHE_OK
-                && curl_share_setopt(
-                    share,
-                    CURLSHOPT_UNLOCKFUNC,
-                    share_unlock_cb as ShareUnlockFn,
-                ) == CURLSHE_OK
-                && curl_share_setopt(
-                    share,
-                    5, /* CURLSHOPT_USERDATA */
-                    locks_ptr as *mut c_void,
-                ) == CURLSHE_OK
-                && curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_SSL_SESSION)
-                    == CURLSHE_OK
-                && curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT) == CURLSHE_OK;
-            if ok {
-                share as usize
-            } else {
-                curl_share_cleanup(share);
-                0
+fn ensure_curl_runtime() -> Result<&'static CurlRuntime, String> {
+    let res = CURL_RUNTIME.get_or_init(|| {
+        let api = dlopen_libcurl()?;
+        unsafe {
+            if (api.global_init)(CURL_GLOBAL_DEFAULT) != CURLE_OK {
+                return Err("curl_global_init failed".to_string());
             }
-        } else {
-            0
-        };
-        Ok(ShareState { handle })
+            let mut locks: [libc::pthread_mutex_t; CURL_LOCK_DATA_LAST] =
+                [libc::PTHREAD_MUTEX_INITIALIZER; CURL_LOCK_DATA_LAST];
+            for lock in &mut locks {
+                let _ = libc::pthread_mutex_init(lock, ptr::null());
+            }
+            let boxed = Box::new(locks);
+            let locks_ptr = Box::into_raw(boxed) as *mut libc::pthread_mutex_t;
+            let share_ptr = (api.share_init)();
+            let share = if !share_ptr.is_null() {
+                let ok =
+                    (api.share_setopt)(share_ptr, CURLSHOPT_LOCKFUNC, share_lock_cb as ShareLockFn)
+                        == CURLSHE_OK
+                        && (api.share_setopt)(
+                            share_ptr,
+                            CURLSHOPT_UNLOCKFUNC,
+                            share_unlock_cb as ShareUnlockFn,
+                        ) == CURLSHE_OK
+                        && (api.share_setopt)(
+                            share_ptr,
+                            CURLSHOPT_USERDATA,
+                            locks_ptr as *mut c_void,
+                        ) == CURLSHE_OK
+                        && (api.share_setopt)(
+                            share_ptr,
+                            CURLSHOPT_SHARE,
+                            CURL_LOCK_DATA_SSL_SESSION,
+                        ) == CURLSHE_OK
+                        && (api.share_setopt)(share_ptr, CURLSHOPT_SHARE, CURL_LOCK_DATA_CONNECT)
+                            == CURLSHE_OK;
+                if ok {
+                    share_ptr as usize
+                } else {
+                    (api.share_cleanup)(share_ptr);
+                    0
+                }
+            } else {
+                0
+            };
+            Ok(CurlRuntime { api, share })
+        }
     });
-    match state {
-        Ok(s) => Ok(s.handle as *mut c_void),
-        Err(()) => Err(()),
+    match res {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(msg.clone()),
     }
 }
 
@@ -209,29 +297,29 @@ fn idle_timeout_secs() -> i64 {
     (HTTP_IDLE_TIMEOUT_DEFAULT_MS + 999) / 1000
 }
 
-unsafe fn configure_tls_and_resilience(curl: *mut c_void) {
+unsafe fn configure_tls_and_resilience(api: &CurlApi, curl: *mut c_void) {
     unsafe {
         if let Some(ca) = resolve_ca_bundle() {
-            curl_easy_setopt(curl, CURLOPT_CAINFO, ca.as_ptr());
+            (api.easy_setopt)(curl, CURLOPT_CAINFO, ca.as_ptr());
         }
         let connect_ms = env_i64(
             "PSI_HTTP_CONNECT_TIMEOUT_MS",
             HTTP_CONNECT_TIMEOUT_DEFAULT_MS,
         );
         if connect_ms > 0 {
-            curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_ms as c_long);
+            (api.easy_setopt)(curl, CURLOPT_CONNECTTIMEOUT_MS, connect_ms as c_long);
         }
-        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1 as c_long);
-        curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, HTTP_TCP_KEEPIDLE_SECS);
-        curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, HTTP_TCP_KEEPINTVL_SECS);
+        (api.easy_setopt)(curl, CURLOPT_TCP_KEEPALIVE, 1 as c_long);
+        (api.easy_setopt)(curl, CURLOPT_TCP_KEEPIDLE, HTTP_TCP_KEEPIDLE_SECS);
+        (api.easy_setopt)(curl, CURLOPT_TCP_KEEPINTVL, HTTP_TCP_KEEPINTVL_SECS);
         let idle = idle_timeout_secs();
         if idle > 0 {
-            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, HTTP_LOW_SPEED_LIMIT);
-            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, idle as c_long);
+            (api.easy_setopt)(curl, CURLOPT_LOW_SPEED_LIMIT, HTTP_LOW_SPEED_LIMIT);
+            (api.easy_setopt)(curl, CURLOPT_LOW_SPEED_TIME, idle as c_long);
         }
         let total_ms = env_i64("PSI_HTTP_TOTAL_TIMEOUT_MS", 0);
         if total_ms > 0 {
-            curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, total_ms as c_long);
+            (api.easy_setopt)(curl, CURLOPT_TIMEOUT_MS, total_ms as c_long);
         }
     }
 }
@@ -250,13 +338,14 @@ unsafe extern "C" fn xferinfo_cb(
     if SigintGuard::sync_sigint(sig) { 1 } else { 0 }
 }
 
-fn curl_error_string(code: c_int, errbuf: &[c_char; CURL_ERROR_SIZE]) -> String {
+#[cold]
+fn curl_error_string(api: &CurlApi, code: c_int, errbuf: &[c_char; CURL_ERROR_SIZE]) -> String {
     if errbuf[0] != 0 {
         return unsafe { CStr::from_ptr(errbuf.as_ptr()) }
             .to_string_lossy()
             .into_owned();
     }
-    unsafe { CStr::from_ptr(curl_easy_strerror(code)) }
+    unsafe { CStr::from_ptr((api.easy_strerror)(code)) }
         .to_string_lossy()
         .into_owned()
 }
@@ -293,9 +382,11 @@ pub fn http_request(
     body: Option<&[u8]>,
     abort_signal: &AbortSignal,
 ) -> Result<(i64, Vec<u8>), String> {
-    let share = ensure_curl_init().map_err(|_| "http init failed".to_string())?;
+    let rt = ensure_curl_runtime()?;
+    let api = &rt.api;
+    let share = rt.share as *mut c_void;
     let c_url = CString::new(url).map_err(|_| "invalid URL".to_string())?;
-    let curl = unsafe { curl_easy_init() };
+    let curl = unsafe { (api.easy_init)() };
     if curl.is_null() {
         return Err("curl_easy_init failed".to_string());
     }
@@ -305,11 +396,11 @@ pub fn http_request(
         let Ok(ch) = CString::new(h.as_str()) else {
             continue;
         };
-        let next = unsafe { curl_slist_append(slist, ch.as_ptr()) };
+        let next = unsafe { (api.slist_append)(slist, ch.as_ptr()) };
         if next.is_null() {
             unsafe {
-                curl_slist_free_all(slist);
-                curl_easy_cleanup(curl);
+                (api.slist_free_all)(slist);
+                (api.easy_cleanup)(curl);
             }
             return Err("out of memory".to_string());
         }
@@ -324,49 +415,49 @@ pub fn http_request(
 
     unsafe {
         if !share.is_null() {
-            curl_easy_setopt(curl, CURLOPT_SHARE, share);
+            (api.easy_setopt)(curl, CURLOPT_SHARE, share);
         }
-        curl_easy_setopt(curl, CURLOPT_URL, c_url.as_ptr());
-        curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
-        configure_tls_and_resilience(curl);
-        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
+        (api.easy_setopt)(curl, CURLOPT_URL, c_url.as_ptr());
+        (api.easy_setopt)(curl, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
+        configure_tls_and_resilience(api, curl);
+        (api.easy_setopt)(curl, CURLOPT_HTTPHEADER, slist);
         if let Some(b) = body {
-            curl_easy_setopt(curl, CURLOPT_POST, 1 as c_long);
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, b.as_ptr() as *const c_void);
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, b.len() as c_long);
+            (api.easy_setopt)(curl, CURLOPT_POST, 1 as c_long);
+            (api.easy_setopt)(curl, CURLOPT_POSTFIELDS, b.as_ptr() as *const c_void);
+            (api.easy_setopt)(curl, CURLOPT_POSTFIELDSIZE, b.len() as c_long);
         }
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, buffered_write_cb as WriteFn);
-        curl_easy_setopt(
+        (api.easy_setopt)(curl, CURLOPT_WRITEFUNCTION, buffered_write_cb as WriteFn);
+        (api.easy_setopt)(
             curl,
             CURLOPT_WRITEDATA,
             &mut response as *mut BufferedBody as *mut c_void,
         );
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0 as c_long);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferinfo_cb as XferInfoFn);
-        curl_easy_setopt(
+        (api.easy_setopt)(curl, CURLOPT_NOPROGRESS, 0 as c_long);
+        (api.easy_setopt)(curl, CURLOPT_XFERINFOFUNCTION, xferinfo_cb as XferInfoFn);
+        (api.easy_setopt)(
             curl,
             CURLOPT_XFERINFODATA,
             abort_signal as *const AbortSignal as *mut c_void,
         );
     }
 
-    let code = unsafe { curl_easy_perform(curl) };
+    let code = unsafe { (api.easy_perform)(curl) };
     let mut status_code: c_long = 0;
     if code == CURLE_OK {
         unsafe {
-            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &mut status_code);
+            (api.easy_getinfo)(curl, CURLINFO_RESPONSE_CODE, &mut status_code);
         }
     }
     unsafe {
-        curl_slist_free_all(slist);
-        curl_easy_cleanup(curl);
+        (api.slist_free_all)(slist);
+        (api.easy_cleanup)(curl);
     }
 
     if code != CURLE_OK {
         if response.too_large {
             return Err("HTTP response exceeded byte limit".to_string());
         }
-        return Err(curl_error_string(code, &errbuf));
+        return Err(curl_error_string(api, code, &errbuf));
     }
     Ok((status_code as i64, response.data))
 }
@@ -447,7 +538,9 @@ impl HttpStream {
         body: Vec<u8>,
         abort_signal: AbortSignal,
     ) -> Result<Self, ()> {
-        let share_usize = ensure_curl_init()? as usize;
+        let rt = ensure_curl_runtime().map_err(|_| ())?;
+        let api = rt.api;
+        let share_usize = rt.share;
         let c_url = CString::new(url).map_err(|_| ())?;
         let c_headers: Vec<CString> = headers
             .into_iter()
@@ -471,7 +564,7 @@ impl HttpStream {
         let state_bg = Arc::clone(&state);
         let handle = thread::Builder::new()
             .spawn(move || unsafe {
-                let curl = curl_easy_init();
+                let curl = (api.easy_init)();
                 if curl.is_null() {
                     let mut g = state_bg.mu.lock().unwrap();
                     g.curl_code = CURLE_OUT_OF_MEMORY;
@@ -482,10 +575,10 @@ impl HttpStream {
 
                 let mut slist: *mut c_void = ptr::null_mut();
                 for ch in &c_headers {
-                    let next = curl_slist_append(slist, ch.as_ptr());
+                    let next = (api.slist_append)(slist, ch.as_ptr());
                     if next.is_null() {
-                        curl_slist_free_all(slist);
-                        curl_easy_cleanup(curl);
+                        (api.slist_free_all)(slist);
+                        (api.easy_cleanup)(curl);
                         let mut g = state_bg.mu.lock().unwrap();
                         g.curl_code = CURLE_OUT_OF_MEMORY;
                         g.done = true;
@@ -496,40 +589,40 @@ impl HttpStream {
                 }
 
                 let mut errbuf = [0 as c_char; CURL_ERROR_SIZE];
-                curl_easy_setopt(curl, CURLOPT_URL, c_url.as_ptr());
-                curl_easy_setopt(curl, CURLOPT_HTTPHEADER, slist);
-                curl_easy_setopt(curl, CURLOPT_POST, 1 as c_long);
-                curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.as_ptr() as *const c_void);
-                curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, body.len() as c_long);
-                curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
+                (api.easy_setopt)(curl, CURLOPT_URL, c_url.as_ptr());
+                (api.easy_setopt)(curl, CURLOPT_HTTPHEADER, slist);
+                (api.easy_setopt)(curl, CURLOPT_POST, 1 as c_long);
+                (api.easy_setopt)(curl, CURLOPT_POSTFIELDS, body.as_ptr() as *const c_void);
+                (api.easy_setopt)(curl, CURLOPT_POSTFIELDSIZE, body.len() as c_long);
+                (api.easy_setopt)(curl, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr());
                 if share_usize != 0 {
-                    curl_easy_setopt(curl, CURLOPT_SHARE, share_usize as *mut c_void);
+                    (api.easy_setopt)(curl, CURLOPT_SHARE, share_usize as *mut c_void);
                 }
-                configure_tls_and_resilience(curl);
-                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, stream_write_cb as WriteFn);
-                curl_easy_setopt(
+                configure_tls_and_resilience(&api, curl);
+                (api.easy_setopt)(curl, CURLOPT_WRITEFUNCTION, stream_write_cb as WriteFn);
+                (api.easy_setopt)(
                     curl,
                     CURLOPT_WRITEDATA,
                     Arc::as_ptr(&state_bg) as *mut c_void,
                 );
-                curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0 as c_long);
-                curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferinfo_cb as XferInfoFn);
-                curl_easy_setopt(
+                (api.easy_setopt)(curl, CURLOPT_NOPROGRESS, 0 as c_long);
+                (api.easy_setopt)(curl, CURLOPT_XFERINFOFUNCTION, xferinfo_cb as XferInfoFn);
+                (api.easy_setopt)(
                     curl,
                     CURLOPT_XFERINFODATA,
                     &abort_signal as *const AbortSignal as *mut c_void,
                 );
 
-                let code = curl_easy_perform(curl);
+                let code = (api.easy_perform)(curl);
                 let mut status: c_long = 0;
                 if code == CURLE_OK {
-                    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &mut status);
+                    (api.easy_getinfo)(curl, CURLINFO_RESPONSE_CODE, &mut status);
                 }
-                curl_slist_free_all(slist);
-                curl_easy_cleanup(curl);
+                (api.slist_free_all)(slist);
+                (api.easy_cleanup)(curl);
 
                 let err_msg = if code != CURLE_OK {
-                    Some(curl_error_string(code, &errbuf))
+                    Some(curl_error_string(&api, code, &errbuf))
                 } else {
                     None
                 };

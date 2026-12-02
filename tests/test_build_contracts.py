@@ -75,6 +75,7 @@ def test_embedded_assets_cover_lua_and_docs(tmp_path: Path, pytestconfig):
     assert "README.md" in payload["docs"]
     assert "docs/architecture.md" in payload["docs"]
     assert isinstance(payload["info"]["ghostty-vt"], bool)
+    assert payload["info"]["lua-bytecode"] is True
 
 
 @pytest.fixture

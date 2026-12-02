@@ -997,6 +997,15 @@ unsafe extern "C" fn lfn_runtime_info(L: *mut lua_State) -> c_int {
         lua_set_field_str(L, -2, c"tui");
         lua_pushboolean(L, if ghostty { 1 } else { 0 });
         lua_set_field_str(L, -2, c"ghostty-vt");
+        lua_pushboolean(
+            L,
+            if embedded::has_precompiled_bytecode() {
+                1
+            } else {
+                0
+            },
+        );
+        lua_set_field_str(L, -2, c"lua-bytecode");
 
         let count = get_session(L).map_or(0, |s| s.count());
         lua_pushinteger(L, count as lua_Integer);
@@ -1385,6 +1394,13 @@ unsafe extern "C" fn lfn_tui_set_tool_progress_handler(L: *mut lua_State) -> c_i
 unsafe extern "C" fn embedded_searcher(L: *mut lua_State) -> c_int {
     unsafe {
         let name = lua_check_string(L, 1);
+        if let Some(bc) = embedded::find_lua_bytecode(&name) {
+            let rc = lua_load_bytecode(L, bc, &name);
+            if rc != LUA_OK {
+                lua_error(L);
+            }
+            return 1;
+        }
         if let Some(entry) = embedded::find_lua(&name) {
             let Some(bytes) = embedded::inflate(entry) else {
                 lua_raise_error(L, &format!("inflate failed for {name}"));
@@ -1864,6 +1880,13 @@ impl PsiVm {
                 {
                     let err = lua_to_string_lossy(L, -1).unwrap_or_default();
                     eprintln!("failed to load Lua bootstrap: {bf}\n{err}");
+                    lua_close(L);
+                    return Err(());
+                }
+            } else if let Some(bc) = embedded::find_lua_bytecode("boot") {
+                if lua_load_bytecode(L, bc, "=boot") != LUA_OK || lua_pcall(L, 0, 0, 0) != LUA_OK {
+                    let err = lua_to_string_lossy(L, -1).unwrap_or_default();
+                    eprintln!("psi: embedded boot failed: {err}");
                     lua_close(L);
                     return Err(());
                 }

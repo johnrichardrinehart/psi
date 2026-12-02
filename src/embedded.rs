@@ -6,6 +6,11 @@ pub struct EmbeddedEntry {
     pub raw_len: usize,
 }
 
+pub struct EmbeddedBytecode {
+    pub name: &'static str,
+    pub data: &'static [u8],
+}
+
 include!(concat!(env!("OUT_DIR"), "/embedded_data.rs"));
 
 unsafe extern "C" {
@@ -19,6 +24,7 @@ unsafe extern "C" {
 
 const Z_OK: c_int = 0;
 
+#[cold]
 pub fn inflate(entry: &EmbeddedEntry) -> Option<Vec<u8>> {
     let mut out = vec![0u8; entry.raw_len];
     let mut dest_len = entry.raw_len as c_ulong;
@@ -40,12 +46,30 @@ pub fn inflate(entry: &EmbeddedEntry) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[inline]
+pub fn find_lua_bytecode(name: &str) -> Option<&'static [u8]> {
+    EMBEDDED_LUA_BYTECODE
+        .binary_search_by_key(&name, |e| e.name)
+        .ok()
+        .map(|idx| EMBEDDED_LUA_BYTECODE[idx].data)
+}
+
+pub fn has_precompiled_bytecode() -> bool {
+    !EMBEDDED_LUA_BYTECODE.is_empty()
+}
+
 pub fn find_lua(name: &str) -> Option<&'static EmbeddedEntry> {
-    EMBEDDED_LUA.iter().find(|e| e.name == name)
+    EMBEDDED_LUA
+        .binary_search_by_key(&name, |e| e.name)
+        .ok()
+        .map(|idx| &EMBEDDED_LUA[idx])
 }
 
 pub fn find_doc(name: &str) -> Option<&'static EmbeddedEntry> {
-    EMBEDDED_DOCS.iter().find(|e| e.name == name)
+    EMBEDDED_DOCS
+        .binary_search_by_key(&name, |e| e.name)
+        .ok()
+        .map(|idx| &EMBEDDED_DOCS[idx])
 }
 
 pub fn lua_names() -> impl Iterator<Item = &'static str> {
