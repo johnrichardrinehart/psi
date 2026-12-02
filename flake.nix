@@ -570,6 +570,22 @@
               '';
             });
 
+        # Nixpkgs restricts roc's meta.platforms to x86_64-linux even though
+        # the compiler builds from source on aarch64-linux. Use cached pkgs.roc
+        # on x86_64-linux and override meta.platforms (skipping x86_64-oriented
+        # checkPhase) on other Linux architectures so aarch64-linux native
+        # builds evaluate cleanly without NIXPKGS_ALLOW_UNSUPPORTED_SYSTEM.
+        rocPkg =
+          if system == "x86_64-linux" then
+            pkgs.roc
+          else
+            (pkgs.callPackage "${nixpkgs}/pkgs/by-name/ro/roc/package.nix" { }).overrideAttrs (old: {
+              doCheck = false;
+              meta = old.meta // {
+                platforms = lib.platforms.linux;
+              };
+            });
+
         # ---- treefmt-nix ------------------------------------------------
 
         treefmtEval = treefmt-nix.lib.evalModule pkgs {
@@ -581,7 +597,7 @@
           };
           settings.formatter = {
             roc = {
-              command = "${pkgs.roc}/bin/roc";
+              command = "${rocPkg}/bin/roc";
               options = [ "format" ];
               includes = [ "roc/**/*.roc" ];
             };
@@ -614,11 +630,20 @@
           else
             "linux-x64";
 
+        staticSpeedLuaFor =
+          {
+            p,
+            extraCflags ? "-O3 -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections",
+          }:
+          (staticLuaFor p).overrideAttrs (old: {
+            NIX_CFLAGS_COMPILE = (old.NIX_CFLAGS_COMPILE or "") + " " + extraCflags;
+          });
+
         rocBuildDeps =
           {
             p,
             curlPkg ? curlWithMbedtls p,
-            luaPkg ? luaFor p,
+            luaPkg ? staticSpeedLuaFor { inherit p; },
             vtPkg ? p.libghostty-vt,
             ghosttyVt ? true,
           }:
@@ -636,169 +661,268 @@
             p,
             rocOptFlag ? "--optimize",
             ghosttyVt ? true,
-            extraCflags ? "-O3",
-            extraLdflags ? "",
-            luaPkg ? luaFor p,
+            staticGhosttyVt ? true,
+            lazyCurl ? true,
+            enablePgo ? false,
+            cpuFlags ? "",
+            extraCflags ? ("-O3 -flto=auto" + lib.optionalString (cpuFlags != "") " ${cpuFlags}"),
+            extraLdflags ? "-flto=auto",
+            curlPkg ? curlWithMbedtls p,
+            luaPkg ? staticSpeedLuaFor { inherit p; },
             vtPkg ? p.libghostty-vt,
             extraMeta ? { },
           }:
           let
             isCross = p.stdenv.buildPlatform != p.stdenv.hostPlatform;
+            usePgo = enablePgo && (p.stdenv.buildPlatform.canExecute p.stdenv.hostPlatform);
             psiHelpers = p.callPackage ./nix/with-plugins.nix { };
             hostCC = "${pkgs.stdenv.cc}/bin/cc";
+            hostLuac = "${pkgs.lua5_5}/bin/luac";
             rocTarget = rocTargetFor p.stdenv;
-            unwrapped = p.stdenv.mkDerivation (finalAttrs: {
-              pname = "psi";
-              version = "0.4.0";
-              src = ./.;
+            rocMakeFlags = [
+              "-f"
+              "roc.mk"
+              "CC=${p.stdenv.cc.targetPrefix}cc"
+              "HOST_CC=${hostCC}"
+              "ROC=${rocPkg}/bin/roc"
+              "LUAC=${hostLuac}"
+              "PKG_CONFIG=pkg-config"
+              "ROC_OPT_FLAG=${rocOptFlag}"
+              "ROC_TARGET=${rocTarget}"
+              "GHOSTTY_VT=${if ghosttyVt then "1" else "0"}"
+              "STATIC_GHOSTTY_VT=${if staticGhosttyVt then "1" else "0"}"
+              "LAZY_CURL=${if lazyCurl then "1" else "0"}"
+              "LIBCURL_PATH=${lib.getLib curlPkg}/lib/libcurl.so.4"
+              "CA_BUNDLE_FILE=${p.cacert}/etc/ssl/certs/ca-bundle.crt"
+              "LUA_BOOT_FILE="
+              "GIT_COMMIT=${self.shortRev or "dirty"}"
+            ];
+            unwrapped = p.stdenv.mkDerivation (
+              finalAttrs:
+              {
+                pname = "psi";
+                version = "0.4.0";
+                src = ./.;
 
-              nativeBuildInputs = buildTools ++ [ pkgs.roc ];
-              depsBuildBuild = [ pkgs.stdenv.cc ] ++ lib.optionals isCross [ pkgs.zlib ];
-              buildInputs = rocBuildDeps {
-                inherit
-                  p
-                  ghosttyVt
-                  luaPkg
-                  vtPkg
-                  ;
-              };
+                nativeBuildInputs = buildTools ++ [
+                  rocPkg
+                  pkgs.lua5_5
+                ];
+                depsBuildBuild = [ pkgs.stdenv.cc ] ++ lib.optionals isCross [ pkgs.zlib ];
+                buildInputs = rocBuildDeps {
+                  inherit
+                    p
+                    curlPkg
+                    ghosttyVt
+                    luaPkg
+                    vtPkg
+                    ;
+                };
 
-              enableParallelBuilding = true;
-              strictDeps = true;
+                enableParallelBuilding = true;
+                strictDeps = true;
 
-              makeFlags = [
-                "-f"
-                "roc.mk"
-                "CC=${p.stdenv.cc.targetPrefix}cc"
-                "HOST_CC=${hostCC}"
-                "ROC=${pkgs.roc}/bin/roc"
-                "PKG_CONFIG=pkg-config"
-                "ROC_OPT_FLAG=${rocOptFlag}"
-                "ROC_TARGET=${rocTarget}"
-                "GHOSTTY_VT=${if ghosttyVt then "1" else "0"}"
-                "CA_BUNDLE_FILE=${p.cacert}/etc/ssl/certs/ca-bundle.crt"
-                "LUA_BOOT_FILE=$(out)/share/psi/boot.lua"
-                "GIT_COMMIT=${self.shortRev or "dirty"}"
-              ];
+                makeFlags = rocMakeFlags;
 
-              preBuild = ''
-                makeFlagsArray+=(
-                  "CFLAGS=${extraCflags}"
-                  "LDFLAGS=${extraLdflags}"
-                )
-              ''
-              + lib.optionalString isCross ''
-                makeFlagsArray+=(
-                  "HOST_CFLAGS_ZLIB=-I${pkgs.zlib.dev}/include"
-                  "HOST_LIBS_ZLIB=-L${pkgs.zlib.out}/lib -lz"
-                )
-              '';
+                preBuild =
+                  lib.optionalString (!usePgo) ''
+                    makeFlagsArray+=(
+                      "CFLAGS=${extraCflags}"
+                      "LDFLAGS=${extraLdflags}"
+                    )
+                  ''
+                  + lib.optionalString isCross ''
+                    makeFlagsArray+=(
+                      "HOST_CFLAGS_ZLIB=-I${pkgs.zlib.dev}/include"
+                      "HOST_LIBS_ZLIB=-L${pkgs.zlib.out}/lib -lz"
+                    )
+                  '';
 
-              installFlags = [ "PREFIX=$(out)" ];
-              stripAllList = [ "bin" ];
+                installFlags = [ "PREFIX=$(out)" ];
+                stripAllList = [ "bin" ];
 
-              passthru = lib.optionalAttrs (p.stdenv.buildPlatform.canExecute p.stdenv.hostPlatform) {
-                tests =
-                  let
-                    pkgPlugin = pkgs.runCommand "psi-roc-test-pkg-plugin" { } ''
-                      mkdir -p "$out/share/psi/extensions/pkg_helper"
-                      cat > "$out/share/psi/extensions/pkg_helper/msg.lua" <<'EOF'
-                      return { greeting = "from-pkg-helper" }
-                      EOF
-                      cat > "$out/share/psi/extensions/pkg_plugin.lua" <<'EOF'
-                      local src = debug.getinfo(1, "S").source:match("^@(.*)$")
-                      local dir = src:match("^(.*)/[^/]+$")
-                      return function(psi)
-                        local msg = dofile(dir .. "/pkg_helper/msg.lua")
-                        psi._test_pkg_plugin = msg.greeting
-                      end
-                      EOF
-                    '';
-                    wrapped =
-                      ((psiHelpers.addWithPlugins finalAttrs.finalPackage).withPlugins [
-                        pkgPlugin
-                      ]).withPlugins
-                        [ ./nix/test-plugin.lua ];
-                    wrappedWithEnv = psiHelpers.wrapPsi {
-                      package = wrapped;
-                      modules = [ { extraEnv.PSI_TEST_MARKER = "module-env-ok"; } ];
+                passthru = lib.optionalAttrs (p.stdenv.buildPlatform.canExecute p.stdenv.hostPlatform) {
+                  tests =
+                    let
+                      pkgPlugin = pkgs.runCommand "psi-roc-test-pkg-plugin" { } ''
+                        mkdir -p "$out/share/psi/extensions/pkg_helper"
+                        cat > "$out/share/psi/extensions/pkg_helper/msg.lua" <<'EOF'
+                        return { greeting = "from-pkg-helper" }
+                        EOF
+                        cat > "$out/share/psi/extensions/pkg_plugin.lua" <<'EOF'
+                        local src = debug.getinfo(1, "S").source:match("^@(.*)$")
+                        local dir = src:match("^(.*)/[^/]+$")
+                        return function(psi)
+                          local msg = dofile(dir .. "/pkg_helper/msg.lua")
+                          psi._test_pkg_plugin = msg.greeting
+                        end
+                        EOF
+                      '';
+                      wrapped =
+                        ((psiHelpers.addWithPlugins finalAttrs.finalPackage).withPlugins [
+                          pkgPlugin
+                        ]).withPlugins
+                          [ ./nix/test-plugin.lua ];
+                      wrappedWithEnv = psiHelpers.wrapPsi {
+                        package = wrapped;
+                        modules = [ { extraEnv.PSI_TEST_MARKER = "module-env-ok"; } ];
+                      };
+                    in
+                    {
+                      version = pkgs.runCommand "${finalAttrs.pname}-roc-version" { } ''
+                        ${finalAttrs.finalPackage}/bin/psi --version > $out
+                      '';
+                      with-plugins = pkgs.runCommand "${finalAttrs.pname}-roc-with-plugins-test" { } ''
+                        set -euo pipefail
+                        tmp="$(mktemp -d)"
+                        trap 'rm -rf "$tmp"' EXIT
+                        export HOME="$tmp/home"
+                        export XDG_CONFIG_HOME="$tmp/config"
+                        export XDG_STATE_HOME="$tmp/state"
+                        export XDG_CACHE_HOME="$tmp/cache"
+                        mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$tmp/user-ext"
+
+                        cat > "$tmp/user-ext/user_plugin.lua" <<'EOF'
+                        return function(psi)
+                          psi._test_user_plugin = "from-user"
+                        end
+                        EOF
+
+                        out1="$(${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(os.getenv("PSI_TEST_MARKER")) }, "|")')"
+                        test "$out1" = "from-pkg-helper|from-file|module-env-ok"
+
+                        out2="$(PSI_EXTENSIONS_DIR="$tmp/user-ext" ${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(psi._test_user_plugin) }, "|")')"
+                        test "$out2" = "from-pkg-helper|from-file|from-user"
+
+                        out3="$(${wrappedWithEnv}/bin/psi --no-extensions --eval 'return tostring(psi._test_pkg_plugin) .. "|" .. tostring(psi._test_file_plugin)')"
+                        test "$out3" = "nil|nil"
+
+                        printf '%s\n%s\n%s\n' "$out1" "$out2" "$out3" > "$out"
+                      '';
+                      ghostty-vt = pkgs.runCommand "${finalAttrs.pname}-roc-ghostty-vt-test" { } ''
+                        set -euo pipefail
+                        tmp="$(mktemp -d)"
+                        trap 'rm -rf "$tmp"' EXIT
+                        export HOME="$tmp/home"
+                        export XDG_CONFIG_HOME="$tmp/config"
+                        export XDG_STATE_HOME="$tmp/state"
+                        export XDG_CACHE_HOME="$tmp/cache"
+                        mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+
+                        result="$(${finalAttrs.finalPackage}/bin/psi --no-extensions --no-prompt-templates --no-context-files --no-trust --eval '
+                          local i = psi.runtime_info()
+                          assert(i["host-language"] == "roc", "expected roc host")
+                          assert(i["ghostty-vt"] == ${if ghosttyVt then "true" else "false"}, "unexpected ghostty-vt")
+                          assert(psi.vt_paste_is_safe("hello") == true)
+                          assert(psi.vt_paste_is_safe("a\nb") == false)
+                          ${lib.optionalString ghosttyVt ''
+                            assert(psi.vt_osc_kind("\27]8;;https://example.com\7") == "hyperlink-start")
+                            assert(psi.vt_sgr_info("\27[4:3m").sets_underline == true)
+                            assert(psi.vt_screen_text("\27[31mhi\27[0m", 20, 5) == "hi")
+                          ''}
+                          return "ok"
+                        ')"
+                        test "$result" = "ok"
+                        echo "$result" > "$out"
+                      '';
                     };
-                  in
-                  {
-                    version = pkgs.runCommand "${finalAttrs.pname}-roc-version" { } ''
-                      ${finalAttrs.finalPackage}/bin/psi --version > $out
-                    '';
-                    with-plugins = pkgs.runCommand "${finalAttrs.pname}-roc-with-plugins-test" { } ''
-                      set -euo pipefail
-                      tmp="$(mktemp -d)"
-                      trap 'rm -rf "$tmp"' EXIT
-                      export HOME="$tmp/home"
-                      export XDG_CONFIG_HOME="$tmp/config"
-                      export XDG_STATE_HOME="$tmp/state"
-                      export XDG_CACHE_HOME="$tmp/cache"
-                      mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$tmp/user-ext"
+                };
 
-                      cat > "$tmp/user-ext/user_plugin.lua" <<'EOF'
-                      return function(psi)
-                        psi._test_user_plugin = "from-user"
-                      end
-                      EOF
+                meta = psiMeta // extraMeta;
+              }
+              // lib.optionalAttrs usePgo {
+                # Two-stage Profile-Guided Optimization (PGO) for native builds:
+                # Stage 1 compiles liblua.a + host/*.c with -fprofile-generate,
+                # trains on the deterministic offline workload in scripts/pgo-train.sh,
+                # and Stage 2 recompiles both at the exact same object paths with
+                # -fprofile-use -fprofile-correction -flto=auto + CPU flags.
+                buildPhase = ''
+                  runHook preBuild
 
-                      out1="$(${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(os.getenv("PSI_TEST_MARKER")) }, "|")')"
-                      test "$out1" = "from-pkg-helper|from-file|module-env-ok"
+                  PGO_DIR="$PWD/build-pgo/profdata"
+                  LUA_PGO_DIR="$PWD/build-pgo/lua"
+                  mkdir -p "$PGO_DIR" "$LUA_PGO_DIR"
+                  tar -xf "${p.lua5_5.src}" --strip-components=1 -C "$LUA_PGO_DIR"
+                  sed -i 's|#define LUA_ROOT.*|#define LUA_ROOT "./"|' "$LUA_PGO_DIR/src/luaconf.h"
 
-                      out2="$(PSI_EXTENSIONS_DIR="$tmp/user-ext" ${wrappedWithEnv}/bin/psi --eval 'return table.concat({ tostring(psi._test_pkg_plugin), tostring(psi._test_file_plugin), tostring(psi._test_user_plugin) }, "|")')"
-                      test "$out2" = "from-pkg-helper|from-file|from-user"
+                  BASE_MAKE_FLAGS=(${lib.escapeShellArgs rocMakeFlags})
 
-                      out3="$(${wrappedWithEnv}/bin/psi --no-extensions --eval 'return tostring(psi._test_pkg_plugin) .. "|" .. tostring(psi._test_file_plugin)')"
-                      test "$out3" = "nil|nil"
+                  # Pre-build Roc object and embedded Lua/docs tables once.
+                  make -j"$NIX_BUILD_CORES" "''${BASE_MAKE_FLAGS[@]}" \
+                    build-roc/roc_app.o \
+                    build-roc/embedded_lua.c \
+                    build-roc/embedded_lua_bc.c \
+                    build-roc/embedded_docs.c
 
-                      printf '%s\n%s\n%s\n' "$out1" "$out2" "$out3" > "$out"
-                    '';
-                    ghostty-vt = pkgs.runCommand "${finalAttrs.pname}-roc-ghostty-vt-test" { } ''
-                      set -euo pipefail
-                      tmp="$(mktemp -d)"
-                      trap 'rm -rf "$tmp"' EXIT
-                      export HOME="$tmp/home"
-                      export XDG_CONFIG_HOME="$tmp/config"
-                      export XDG_STATE_HOME="$tmp/state"
-                      export XDG_CACHE_HOME="$tmp/cache"
-                      mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+                  # Stage 1: instrumented liblua.a + host/*.c (no LTO during instrumentation).
+                  STAGE1_CFLAGS="-O3 ${cpuFlags} -fprofile-generate=$PGO_DIR -ffunction-sections -fdata-sections"
+                  make -C "$LUA_PGO_DIR/src" -j"$NIX_BUILD_CORES" liblua.a \
+                    CC="${p.stdenv.cc.targetPrefix}cc" \
+                    AR="${p.stdenv.cc.targetPrefix}ar rcu" \
+                    RANLIB="${p.stdenv.cc.targetPrefix}ranlib" \
+                    CFLAGS="$STAGE1_CFLAGS -DLUA_USE_LINUX"
 
-                      result="$(${finalAttrs.finalPackage}/bin/psi --no-extensions --no-prompt-templates --no-context-files --no-trust --eval '
-                        local i = psi.runtime_info()
-                        assert(i["host-language"] == "roc", "expected roc host")
-                        assert(i["ghostty-vt"] == ${if ghosttyVt then "true" else "false"}, "unexpected ghostty-vt")
-                        assert(psi.vt_paste_is_safe("hello") == true)
-                        assert(psi.vt_paste_is_safe("a\nb") == false)
-                        ${lib.optionalString ghosttyVt ''
-                          assert(psi.vt_osc_kind("\27]8;;https://example.com\7") == "hyperlink-start")
-                          assert(psi.vt_sgr_info("\27[4:3m").sets_underline == true)
-                          assert(psi.vt_screen_text("\27[31mhi\27[0m", 20, 5) == "hi")
-                        ''}
-                        return "ok"
-                      ')"
-                      test "$result" = "ok"
-                      echo "$result" > "$out"
-                    '';
-                  };
-              };
+                  make -j"$NIX_BUILD_CORES" "''${BASE_MAKE_FLAGS[@]}" \
+                    "PSI_CFLAGS_LUA=-I$LUA_PGO_DIR/src" \
+                    "PSI_LIBS_LUA=$LUA_PGO_DIR/src/liblua.a" \
+                    "CFLAGS=-O3 ${cpuFlags} -fprofile-generate=$PGO_DIR" \
+                    "LDFLAGS=-fprofile-generate=$PGO_DIR"
 
-              meta = psiMeta // extraMeta;
-            });
+                  # Train Stage 1 binary on the deterministic offline workload.
+                  bash ./scripts/pgo-train.sh build-roc/psi "$TMPDIR/pgo-train"
+
+                  gcda_total=$(find "$PGO_DIR" -name '*.gcda' | wc -l)
+                  gcda_lua=$(find "$PGO_DIR" -name '*lvm*.gcda' | wc -l)
+                  gcda_host=$(find "$PGO_DIR" -name '*vm*.gcda' | wc -l)
+                  echo "PGO profiles collected: total=$gcda_total lua_lvm=$gcda_lua host_vm=$gcda_host"
+                  test "$gcda_total" -gt 10
+                  test "$gcda_lua" -ge 1
+                  test "$gcda_host" -ge 1
+
+                  # Stage 2: recompile liblua.a + host/*.c at the exact same object paths
+                  # with -fprofile-use -fprofile-correction and full LTO.
+                  rm -f "$LUA_PGO_DIR/src"/*.o "$LUA_PGO_DIR/src/liblua.a"
+                  find build-roc/host build-roc/src -name '*.o' -delete
+                  rm -f build-roc/embedded_*.o build-roc/psi
+
+                  STAGE2_PGO_FLAGS="-fprofile-use=$PGO_DIR -fprofile-correction -Wno-missing-profile"
+                  make -C "$LUA_PGO_DIR/src" -j"$NIX_BUILD_CORES" liblua.a \
+                    CC="${p.stdenv.cc.targetPrefix}cc" \
+                    AR="${p.stdenv.cc.targetPrefix}ar rcu" \
+                    RANLIB="${p.stdenv.cc.targetPrefix}ranlib" \
+                    CFLAGS="-O3 -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections ${cpuFlags} $STAGE2_PGO_FLAGS -DLUA_USE_LINUX"
+
+                  make -j"$NIX_BUILD_CORES" "''${BASE_MAKE_FLAGS[@]}" \
+                    "PSI_CFLAGS_LUA=-I$LUA_PGO_DIR/src" \
+                    "PSI_LIBS_LUA=$LUA_PGO_DIR/src/liblua.a" \
+                    "CFLAGS=-O3 -flto=auto ${cpuFlags} $STAGE2_PGO_FLAGS" \
+                    "LDFLAGS=-flto=auto $STAGE2_PGO_FLAGS"
+
+                  runHook postBuild
+                '';
+              }
+            );
           in
           psiHelpers.addWithPlugins unwrapped;
 
         # ---- UZ801 Cortex-A53 r0p0 (+crc, -crypto) tuned package --------
         # Hardware profile from uz801-0 /proc/cpuinfo:
         #   ARM Cortex-A53 r0p0 (fp asimd crc32 cpuid; NO crypto/aes/sha2)
+        # Always enforces explicit cortex-a53+crc+nocrypto flags even when built
+        # natively on aarch64-linux (e.g. Neoverse-N1), never -march=native.
+        # Enables two-stage PGO automatically on native aarch64-linux builds
+        # while keeping x86_64-linux cross-builds emulation-free.
         mkPsiUz801 =
           let
-            uz801Cflags = "-O3 -mcpu=cortex-a53+crc+nocrypto -mtune=cortex-a53";
+            uz801CpuFlags = "-mcpu=cortex-a53+crc+nocrypto -mtune=cortex-a53";
+            uz801Cflags = "-O3 -flto=auto ${uz801CpuFlags}";
+            uz801LibCflags = "-O3 -flto=auto -ffat-lto-objects -ffunction-sections -fdata-sections ${uz801CpuFlags}";
             pArm = if pkgs.stdenv.hostPlatform.isAarch64 then pkgs else pkgs.pkgsCross.aarch64-multiplatform;
-            luaUz801 = (luaFor pArm).overrideAttrs (old: {
-              NIX_CFLAGS_COMPILE = (old.NIX_CFLAGS_COMPILE or "") + " " + uz801Cflags;
-            });
+            nativeAarch64 = pArm.stdenv.buildPlatform.canExecute pArm.stdenv.hostPlatform;
+            luaUz801 = staticSpeedLuaFor {
+              p = pArm;
+              extraCflags = uz801LibCflags;
+            };
             vtUz801 = pArm.libghostty-vt.overrideAttrs (old: {
               zigBuildFlags =
                 map (f: if f == "-Dcpu=baseline" then "-Dcpu=cortex_a53+crc-crypto" else f) (
@@ -811,11 +935,16 @@
             p = pArm;
             rocOptFlag = "--optimize";
             ghosttyVt = true;
+            staticGhosttyVt = true;
+            lazyCurl = true;
+            enablePgo = nativeAarch64;
+            cpuFlags = uz801CpuFlags;
             extraCflags = uz801Cflags;
+            extraLdflags = "-flto=auto";
             luaPkg = luaUz801;
             vtPkg = vtUz801;
             extraMeta = {
-              description = "psi coding agent (Roc host, tuned for UZ801 Cortex-A53 r0p0 +crc -crypto)";
+              description = "psi coding agent (Roc host, tuned for UZ801 Cortex-A53 r0p0 +crc -crypto${lib.optionalString nativeAarch64 ", PGO"})";
               platforms = [ "aarch64-linux" ];
             };
           };
@@ -852,6 +981,10 @@
           };
         }
         // lib.optionalAttrs isLinux {
+          psi-pgo = mkPsiRoc {
+            p = pkgs;
+            enablePgo = true;
+          };
           psi-uz801 = mkPsiUz801;
         }
         // linuxOnlyPackages
@@ -863,12 +996,12 @@
 
         checks = {
           formatting = treefmtEval.config.build.check self;
-          roc-check = pkgs.runCommand "psi-roc-check" { nativeBuildInputs = [ pkgs.roc ]; } ''
+          roc-check = pkgs.runCommand "psi-roc-check" { nativeBuildInputs = [ rocPkg ]; } ''
             cp -r ${./roc} roc
             roc check roc/main.roc
             touch "$out"
           '';
-          roc-test = pkgs.runCommand "psi-roc-test" { nativeBuildInputs = [ pkgs.roc ]; } ''
+          roc-test = pkgs.runCommand "psi-roc-test" { nativeBuildInputs = [ rocPkg ]; } ''
             cp -r ${./roc} roc
             roc test roc/main.roc
             touch "$out"
@@ -908,13 +1041,12 @@
               pkgs.gcc
               pkgs.libghostty-vt
               pkgs.python3
-              pkgs.roc
+              rocPkg
             ];
             text = ''
               cd "''${PSI_SRC:-$PWD}"
               export NIX_ENFORCE_NO_NATIVE=0
-              export LDFLAGS="-Wl,-rpath,${pkgs.libghostty-vt}/lib"
-              make -f roc.mk native -j"$(nproc)"
+              make -f roc.mk native LIBCURL_PATH="${lib.getLib (curlWithMbedtls pkgs)}/lib/libcurl.so.4" -j"$(nproc)"
               exec python3 tests/bench.py --psi build-roc-native/psi "$@"
             '';
           };
@@ -1130,7 +1262,7 @@
                     ps.pytest
                   ]))
                   pkgs.ripgrep
-                  pkgs.roc
+                  rocPkg
                   pkgs.stylua
                   treefmtEval.config.build.wrapper
                 ]
