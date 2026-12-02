@@ -1,0 +1,39 @@
+#pragma once
+
+#include <cstdio>
+#include <ghostty/vt.h>
+#include <lua.hpp>
+
+#include "psi/common.hpp"
+#include "psi/host_ops.hpp"
+
+struct psi_agent_observer;
+struct psi_abort_signal;
+struct psi_cli_options;
+
+struct psi_vm {
+    lua_State *L = nullptr;
+    const char *boot_file = nullptr;
+    psi_host_context host{};
+    int tui_active = 0;
+    int tui_tick_callback_ref = -2;
+    int tui_tool_progress_callback_ref = -2;
+    GhosttySgrParser sgr_parser = nullptr;
+    GhosttyOscParser osc_parser = nullptr;
+};
+
+int psi_vm_init(psi_vm *vm, const char *boot_file, FILE *input, FILE *output, FILE *error_output,
+    int load_extensions, int interactive, int trust_override);
+void psi_vm_destroy(psi_vm *vm);
+void psi_vm_bind_session(psi_vm *vm, psi_session *session);
+void psi_vm_set_tui_active(psi_vm *vm, int active);
+
+int psi_vm_run_agent_turn(psi_vm *vm, const char *user_text, psi_agent_observer *observer,
+    psi_abort_signal *abort_signal, const char *model, long max_tokens, char **response_text);
+int psi_vm_run_agent_compact(psi_vm *vm, size_t keep_recent, psi_abort_signal *abort_signal,
+    const char *model, long max_tokens, char **summary_text);
+
+int psi_vm_session_save(psi_vm *vm, const char *path);
+int psi_vm_session_load(psi_vm *vm, const char *path);
+
+int psi_vm_run_lua_mode(psi_vm *vm, const char *mode, const psi_cli_options *options);

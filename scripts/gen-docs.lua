@@ -58,39 +58,18 @@ end
 
 -- -------------------------------------------------------- generators --
 
--- ----------------------------------------------------------- C parsing --
+-- ----------------------------------------------------------- C++ parsing --
 
 local function parse_cli_options(source)
   local opts = {}
-  for short, long, var, desc in
-    source:gmatch('arg_str0%(([^,]+),%s*"([%w-]+)",%s*"([^"]+)",%s*"([^"]-)"%)')
-  do
+  for short, long, var, desc, kind in source:gmatch(
+    '{%s*([^,]+),%s*"([%w-]+)",%s*([^,]+),%s*"([^"]-)",%s*OptKind::(%w+)%s*}'
+  ) do
     opts[#opts + 1] = {
-      kind = "str",
+      kind = kind:lower(),
       short = short:match('"(.-)"'),
       long = long,
-      var = var,
-      desc = desc,
-    }
-  end
-  for short, long, desc in
-    source:gmatch('arg_lit0%(([^,]+),%s*"([%w-]+)",%s*"([^"]-)"%)')
-  do
-    opts[#opts + 1] = {
-      kind = "lit",
-      short = short:match('"(.-)"'),
-      long = long,
-      desc = desc,
-    }
-  end
-  for short, long, var, desc in
-    source:gmatch('arg_int0%(([^,]+),%s*"([%w-]+)",%s*"([^"]+)",%s*"([^"]-)"%)')
-  do
-    opts[#opts + 1] = {
-      kind = "int",
-      short = short:match('"(.-)"'),
-      long = long,
-      var = var,
+      var = var:match('"(.-)"'),
       desc = desc,
     }
   end
@@ -101,7 +80,7 @@ local function parse_cli_options(source)
 end
 
 function M.cli_options_table()
-  local source = read_file("src/runtime/cli.c")
+  local source = read_file("src/runtime/cli.cpp")
   local opts = parse_cli_options(source)
   local lines = {
     "| Flag | Argument | Description |",
@@ -139,12 +118,12 @@ function M.man_page()
   emit(".B psi")
   emit("[\\fIoptions\\fR] [\\fImessage\\fR]")
   emit(".SH DESCRIPTION")
-  emit("psi is a small terminal coding agent. The host runtime is C89;")
+  emit("psi is a small terminal coding agent. The host runtime is C++23;")
   emit("the agent loop, providers, and TUI are pure Lua. With no flags,")
   emit("psi opens the inline TUI over the same runtime that")
   emit("\\fB--print\\fR, \\fB--agent\\fR, and \\fB--repl\\fR drive.")
   emit(".SH OPTIONS")
-  local cli = parse_cli_options(read_file("src/runtime/cli.c"))
+  local cli = parse_cli_options(read_file("src/runtime/cli.cpp"))
   for _, opt in ipairs(cli) do
     local label
     if opt.short and opt.short ~= "" then

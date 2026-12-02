@@ -1,4 +1,4 @@
-# psi build. Designed for GNU make 3.81+.
+# psi build (Modern C++23 + Clang Cross-TU Full LTO).
 
 # ---- Install paths ----
 PREFIX     ?= /usr/local
@@ -9,20 +9,16 @@ MANDIR     ?= $(PREFIX)/share/man
 MAN1DIR     = $(MANDIR)/man1
 
 # ---- Toolchain ----
-CC              ?= cc
-HOST_CC         ?= $(CC)
+CXX             ?= clang++
+HOST_CXX        ?= $(CXX)
+LUAC            ?= luac
 PKG_CONFIG      ?= pkg-config
-HOST_PKG_CONFIG ?= $(PKG_CONFIG)
 INSTALL         ?= install
 INSTALL_PROGRAM ?= $(INSTALL) -m 755
 INSTALL_DATA    ?= $(INSTALL) -m 644
 INSTALL_DIR     ?= $(INSTALL) -d
-CPPCHECK        ?= cppcheck
 CLANG_FORMAT    ?= clang-format
 LUACHECK        ?= luacheck
-SCAN_BUILD      ?= scan-build-py
-SCAN_BUILD_CC   ?= gcc
-SCAN_BUILD_ANALYZER ?= clang
 STYLUA          ?= stylua
 
 # ---- Feature gates ----
@@ -31,6 +27,7 @@ ANSI          ?= 1
 COLOR         ?= 1
 MCP           ?= 1
 REPL_EDITLINE ?= 1
+LTO           ?= 1
 STATIC        ?= 0
 
 # Lua TUI is ANSI-terminal-only; ANSI=0 implies TUI=0.
@@ -39,64 +36,55 @@ override TUI := 0
 endif
 
 # ---- User-facing flags ----
-CFLAGS        ?= -O2
+CXXFLAGS      ?= -O3
+HOST_CXXFLAGS ?= -O2
 CPPFLAGS      ?=
 LDFLAGS       ?=
 RPATH_LDFLAGS ?=
-# Simply-expanded so git runs once per make invocation, not once per
-# compiled object; the origin check preserves env/command-line overrides.
+
 ifeq ($(origin GIT_COMMIT), undefined)
 GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || printf unknown)
 endif
 
-# -Wno-long-long suppresses the C90-pedantic warning Lua forces
-# via lua_Integer being long long.
-STRICT_CFLAGS ?= -std=c89 -pedantic -Wall -Wextra -Werror -Wno-long-long
-BASE_CFLAGS    = $(STRICT_CFLAGS)
+STRICT_CXXFLAGS ?= -std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Werror
+LTO_CXXFLAGS    := $(if $(filter 1,$(LTO)),-flto=full,)
+LTO_LDFLAGS     := $(if $(filter 1,$(LTO)),-flto=full,)
 
-# Auto-deps: gcc/clang/tcc emit .d files with these flags. On
-# toolchains that can't (e.g. Plan 9 pcc), `make DEPFLAGS=` disables
-# header-driven rebuild tracking; the build itself still works.
+BASE_CXXFLAGS   = $(STRICT_CXXFLAGS) -ffunction-sections -fdata-sections
+GEN_CXXFLAGS    = -std=c++23 -fno-exceptions -fno-rtti -O2 -ffunction-sections -fdata-sections
+
 DEPFLAGS ?= -MMD -MP
 
 # ---- Build outputs ----
 BUILD_DIR      = build
 TARGET         = $(BUILD_DIR)/psi
-# Packagers that ship lua/ on disk can bake its boot path here (e.g.
-# make LUA_BOOT_FILE=/usr/share/psi/boot.lua). Empty means the binary
-# boots its embedded copy and never consults the filesystem.
 LUA_BOOT_FILE ?=
-# Simply-expanded so curl-config runs once per make invocation.
-CURL_SSL_BACKENDS := $(shell curl-config --ssl-backends 2>/dev/null)
-CURL_CA_BUNDLE    := $(shell curl-config --ca 2>/dev/null)
-CA_BUNDLE_FILE ?= $(CURL_CA_BUNDLE)
+CA_BUNDLE_FILE ?=
+LIBCURL_PATH  ?=
 
-SOURCES := $(sort $(shell find src -name '*.c' 2>/dev/null))
-OBJECTS := $(SOURCES:%.c=$(BUILD_DIR)/%.o)
-C_FORMAT_FILES := $(sort $(shell find include scripts src -type f \( -name '*.c' -o -name '*.h' \) 2>/dev/null))
+SOURCES := $(sort $(shell find src -name '*.cpp' 2>/dev/null))
+OBJECTS := $(SOURCES:%.cpp=$(BUILD_DIR)/%.o)
+CPP_FORMAT_FILES := $(sort $(shell find include scripts src -type f \( -name '*.cpp' -o -name '*.hpp' \) 2>/dev/null))
 
 LUA_SOURCES = lua/boot.lua $(sort $(shell find lua/psi -name '*.lua' 2>/dev/null))
 DOC_SOURCES = README.md $(sort $(wildcard docs/*.md))
-EMBED_TOOL  = $(BUILD_DIR)/embed
-EMBED_LUA   = $(BUILD_DIR)/embedded_lua.c
-EMBED_DOCS  = $(BUILD_DIR)/embedded_docs.c
+EMBED_TOOL    = $(BUILD_DIR)/embed
+EMBED_LUA_BC  = $(BUILD_DIR)/embedded_lua_bc.cpp
+EMBED_LUA     = $(BUILD_DIR)/embedded_lua.cpp
+EMBED_DOCS    = $(BUILD_DIR)/embedded_docs.cpp
 EMBED_CA_FILE ?=
-EMBED_CA_KEY ?= ca-bundle
-EMBED_CA    = $(BUILD_DIR)/embedded_ca.c
-GEN_OBJECTS = $(EMBED_LUA:.c=.o) $(EMBED_DOCS:.c=.o)
+EMBED_CA_KEY  ?= ca-bundle
+EMBED_CA      = $(BUILD_DIR)/embedded_ca.cpp
+GEN_OBJECTS   = $(EMBED_LUA_BC:.cpp=.o) $(EMBED_LUA:.cpp=.o) $(EMBED_DOCS:.cpp=.o)
 ifneq ($(EMBED_CA_FILE),)
-GEN_OBJECTS += $(EMBED_CA:.c=.o)
+GEN_OBJECTS += $(EMBED_CA:.cpp=.o)
 EMBED_CA_CPPFLAGS = -DPSI_HAVE_EMBEDDED_CA=1
 endif
 CA_BUNDLE_CPPFLAGS = $(if $(CA_BUNDLE_FILE),-DPSI_CA_BUNDLE_FILE=\"$(CA_BUNDLE_FILE)\")
-DEPS       := $(OBJECTS:.o=.d) $(GEN_OBJECTS:.o=.d)
+LIBCURL_CPPFLAGS   = $(if $(LIBCURL_PATH),-DPSI_LIBCURL_PATH=\"$(LIBCURL_PATH)\")
+DEPS := $(OBJECTS:.o=.d) $(GEN_OBJECTS:.o=.d)
 
 # ---- Dependencies via pkg-config ----
-#
-# Set PSI_CFLAGS_<DEP>= / PSI_LIBS_<DEP>= in the environment to skip
-# pkg-config for a particular package — useful on hosts where the
-# package is named differently (lua5.5 vs lua55 vs lua) or where
-# pkg-config isn't available at all.
 ifeq ($(STATIC),1)
 PKG_CONFIG_FLAGS = --static
 LDFLAGS         += -static
@@ -107,17 +95,10 @@ endif
 pkg_cflags = $(if $(filter undefined,$(origin PSI_CFLAGS_$(1))),$(shell $(PKG_CONFIG) $(PKG_CONFIG_FLAGS) --cflags $(2) 2>/dev/null),$(PSI_CFLAGS_$(1)))
 pkg_libs   = $(if $(filter undefined,$(origin PSI_LIBS_$(1))),$(shell $(PKG_CONFIG) $(PKG_CONFIG_FLAGS) --libs $(2) 2>/dev/null),$(PSI_LIBS_$(1)))
 
-# Each PKG_DEPS entry is "<override-prefix>:<pkg-config-name>".
-dep_cflags = $(call pkg_cflags,$(firstword $(subst :, ,$(1))),$(lastword $(subst :, ,$(1))))
-dep_libs   = $(call pkg_libs,$(firstword $(subst :, ,$(1))),$(lastword $(subst :, ,$(1))))
-
 LUA_PKG_CONFIG ?= lua5.5
-PKG_DEPS  = LUA:$(LUA_PKG_CONFIG) CJSON:libcjson CURL:libcurl ZLIB:zlib
-PKG_DEPS += $(if $(filter 1,$(REPL_EDITLINE)),EDIT:libedit)
+GHOSTTY_VT_PKG_CONFIG ?= libghostty-vt-static
 
-# Simply-expanded (:=) so the pkg-config shells inside dep_cflags /
-# dep_libs run only once per make invocation.
-LOCAL_CPPFLAGS := -Iinclude -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=600 \
+LOCAL_CPPFLAGS := -Iinclude -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 \
                   -DPSI_LUA_BOOT_FILE=\"$(LUA_BOOT_FILE)\" \
                   -DPSI_GIT_COMMIT=\"$(GIT_COMMIT)\" \
                   -DPSI_ENABLE_TUI=$(TUI) \
@@ -127,52 +108,46 @@ LOCAL_CPPFLAGS := -Iinclude -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=600 \
                   -DPSI_ENABLE_REPL_EDITLINE=$(REPL_EDITLINE)
 LOCAL_CPPFLAGS += $(EMBED_CA_CPPFLAGS)
 LOCAL_CPPFLAGS += $(CA_BUNDLE_CPPFLAGS)
-LOCAL_CPPFLAGS += $(foreach d,$(PKG_DEPS),$(call dep_cflags,$(d)))
-LOCAL_CPPFLAGS += $(call pkg_cflags,ARGTABLE,argtable3)
+LOCAL_CPPFLAGS += $(LIBCURL_CPPFLAGS)
+LOCAL_CPPFLAGS += $(call pkg_cflags,LUA,$(LUA_PKG_CONFIG))
+LOCAL_CPPFLAGS += $(call pkg_cflags,GHOSTTY_VT,$(GHOSTTY_VT_PKG_CONFIG))
+# libcurl is lazily dlopen()'d at runtime; only headers are needed at compile time.
+LOCAL_CPPFLAGS += $(call pkg_cflags,CURL,libcurl)
 
-LOCAL_LDFLAGS := $(foreach d,$(PKG_DEPS),$(call dep_libs,$(d)))
-# argtable3 isn't always packaged with pkg-config; fall back to -largtable3.
-LOCAL_LDFLAGS += $(if $(filter undefined,$(origin PSI_LIBS_ARGTABLE)),$(or $(call pkg_libs,ARGTABLE,argtable3),-largtable3),$(PSI_LIBS_ARGTABLE))
+LOCAL_LDFLAGS := $(LTO_LDFLAGS)
+LOCAL_LDFLAGS += $(call pkg_libs,LUA,$(LUA_PKG_CONFIG))
+LOCAL_LDFLAGS += $(call pkg_libs,GHOSTTY_VT,$(GHOSTTY_VT_PKG_CONFIG))
 LOCAL_LDFLAGS += $(if $(filter undefined,$(origin PSI_LIBS_PTHREAD)),-lpthread,$(PSI_LIBS_PTHREAD))
+LOCAL_LDFLAGS += $(if $(filter undefined,$(origin PSI_LIBS_MATH)),-lm,$(PSI_LIBS_MATH))
 
 comma := ,
 LOCAL_RPATH_LDFLAGS := $(patsubst -L%,-Wl$(comma)-rpath$(comma)%,$(filter -L%,$(LOCAL_LDFLAGS)))
 
-# ---- Hardening ----
-# Each flag is probe-tested against $(CC) so non-ELF or minimal
-# toolchains (pcc, cosmocc, musl-cross) degrade gracefully instead of
-# failing the build. HARDENING=0 skips the probes entirely.
+# ---- Hardening & Linker GC ----
 HARDENING ?= 1
 ifeq ($(HARDENING),1)
-cc_cflag_ok = $(shell printf 'int main(void){return 0;}\n' | $(CC) $(1) -Werror -x c -c -o /dev/null - >/dev/null 2>&1 && echo yes)
-cc_ldflag_ok = $(shell printf 'int main(void){return 0;}\n' | $(CC) $(LDFLAGS) $(1) -Werror -x c - -o /dev/null >/dev/null 2>&1 && echo yes)
-# -U first: toolchains whose specs pre-define _FORTIFY_SOURCE would
-# otherwise warn on the redefinition (fatal under -Werror).
-HARDENING_CFLAGS := $(if $(filter yes,$(call cc_cflag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)),-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
-HARDENING_CFLAGS += $(if $(filter yes,$(call cc_cflag_ok,-fstack-protector-strong)),-fstack-protector-strong)
-HARDENING_CFLAGS += $(if $(filter yes,$(call cc_cflag_ok,-fPIE)),-fPIE)
-HARDENING_LDFLAGS := $(if $(filter yes,$(call cc_ldflag_ok,-pie -Wl$(comma)-z$(comma)relro$(comma)-z$(comma)now)),-pie -Wl$(comma)-z$(comma)relro$(comma)-z$(comma)now)
-BASE_CFLAGS += $(HARDENING_CFLAGS)
+cxx_flag_ok = $(shell printf 'int main(){return 0;}\n' | $(CXX) $(1) -Werror -x c++ -c -o /dev/null - >/dev/null 2>&1 && echo yes)
+cxx_ldflag_ok = $(shell printf 'int main(){return 0;}\n' | $(CXX) $(LDFLAGS) $(1) -Werror -x c++ - -o /dev/null >/dev/null 2>&1 && echo yes)
+HARDENING_CXXFLAGS := $(if $(filter yes,$(call cxx_flag_ok,-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)),-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2)
+HARDENING_CXXFLAGS += $(if $(filter yes,$(call cxx_flag_ok,-fstack-protector-strong)),-fstack-protector-strong)
+HARDENING_CXXFLAGS += $(if $(filter yes,$(call cxx_flag_ok,-fPIE)),-fPIE)
+HARDENING_LDFLAGS := $(if $(filter yes,$(call cxx_ldflag_ok,-pie -Wl$(comma)-z$(comma)relro$(comma)-z$(comma)now)),-pie -Wl$(comma)-z$(comma)relro$(comma)-z$(comma)now)
+HARDENING_LDFLAGS += $(if $(filter yes,$(call cxx_ldflag_ok,-Wl$(comma)--gc-sections -Wl$(comma)--as-needed)),-Wl$(comma)--gc-sections -Wl$(comma)--as-needed)
+BASE_CXXFLAGS += $(HARDENING_CXXFLAGS)
 LOCAL_LDFLAGS := $(HARDENING_LDFLAGS) $(LOCAL_LDFLAGS)
 endif
-
-# Cross builds: HOST_* vars must point at the build host's zlib so
-# the embed helper doesn't link against the target arch's libs.
-HOST_CFLAGS_ZLIB ?= $(shell $(HOST_PKG_CONFIG) --cflags zlib)
-HOST_LIBS_ZLIB   ?= $(shell $(HOST_PKG_CONFIG) --libs zlib)
 
 # ---- Default target ----
 .DEFAULT_GOAL := all
 all: $(TARGET)
 
-# Content comparison preserves timestamps on unchanged invocations. Separate
-# manifests also detect removed inputs, which timestamp prerequisites cannot.
 COMPILE_CONFIG = $(BUILD_DIR)/.compile-config
-LINK_CONFIG = $(BUILD_DIR)/.link-config
-HOST_CONFIG = $(BUILD_DIR)/.host-config
-LUA_CONFIG = $(BUILD_DIR)/.lua-config
-DOCS_CONFIG = $(BUILD_DIR)/.docs-config
-CA_CONFIG = $(BUILD_DIR)/.ca-config
+LINK_CONFIG    = $(BUILD_DIR)/.link-config
+HOST_CONFIG    = $(BUILD_DIR)/.host-config
+LUA_BC_CONFIG  = $(BUILD_DIR)/.lua-bc-config
+LUA_CONFIG     = $(BUILD_DIR)/.lua-config
+DOCS_CONFIG    = $(BUILD_DIR)/.docs-config
+CA_CONFIG      = $(BUILD_DIR)/.ca-config
 
 shell_quote = '$(subst ','"'"',$(1))'
 define update_config
@@ -187,27 +162,29 @@ endef
 FORCE:
 
 $(COMPILE_CONFIG): FORCE
-	$(call update_config,$(CC) $(CPPFLAGS) $(LOCAL_CPPFLAGS) $(BASE_CFLAGS) $(CFLAGS) $(DEPFLAGS))
+	$(call update_config,$(CXX) $(CPPFLAGS) $(LOCAL_CPPFLAGS) $(BASE_CXXFLAGS) $(LTO_CXXFLAGS) $(CXXFLAGS) $(DEPFLAGS))
 $(LINK_CONFIG): FORCE
-	$(call update_config,$(CC) $(LDFLAGS) $(RPATH_LDFLAGS) $(OBJECTS) $(GEN_OBJECTS) $(LOCAL_LDFLAGS))
+	$(call update_config,$(CXX) $(LDFLAGS) $(RPATH_LDFLAGS) $(OBJECTS) $(GEN_OBJECTS) $(LOCAL_LDFLAGS))
 $(HOST_CONFIG): FORCE
-	$(call update_config,$(HOST_CC) -O2 $(HOST_CFLAGS_ZLIB) $(HOST_LIBS_ZLIB))
+	$(call update_config,$(HOST_CXX) $(HOST_CXXFLAGS))
+$(LUA_BC_CONFIG): FORCE
+	$(call update_config,--table=psi_embedded_lua_bytecode_table --luac=$(LUAC) $(LUA_SOURCES))
 $(LUA_CONFIG): FORCE
-	$(call update_config,$(LUA_SOURCES))
+	$(call update_config,--table=psi_embedded_lua_table --cold-section $(LUA_SOURCES))
 $(DOCS_CONFIG): FORCE
-	$(call update_config,--table=psi_embedded_docs_table --raw-keys $(DOC_SOURCES))
+	$(call update_config,--table=psi_embedded_docs_table --raw-keys --cold-section $(DOC_SOURCES))
 $(CA_CONFIG): FORCE
-	$(call update_config,--table=psi_embedded_ca_table --key=$(EMBED_CA_KEY) $(EMBED_CA_FILE))
+	$(call update_config,--table=psi_embedded_ca_table --key=$(EMBED_CA_KEY) --cold-section $(EMBED_CA_FILE))
 
 # ---- Pattern rules ----
-$(OBJECTS): $(BUILD_DIR)/%.o: %.c $(COMPILE_CONFIG)
+$(OBJECTS): $(BUILD_DIR)/%.o: %.cpp $(COMPILE_CONFIG)
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) $(LOCAL_CPPFLAGS) $(BASE_CFLAGS) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(LOCAL_CPPFLAGS) $(BASE_CXXFLAGS) $(LTO_CXXFLAGS) $(CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
-# Generated blobs only need psi/embedded_data.h.
-$(GEN_OBJECTS): $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.c $(COMPILE_CONFIG)
+# Generated data blobs are pure .rodata; compile without LTO overhead.
+$(GEN_OBJECTS): $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.cpp $(COMPILE_CONFIG)
 	@mkdir -p $(@D)
-	$(CC) $(CPPFLAGS) -Iinclude $(BASE_CFLAGS) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(CXX) $(CPPFLAGS) -Iinclude $(GEN_CXXFLAGS) $(HARDENING_CXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
 -include $(DEPS)
 
@@ -215,36 +192,30 @@ $(GEN_OBJECTS): $(BUILD_DIR)/%.o: $(BUILD_DIR)/%.c $(COMPILE_CONFIG)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(EMBED_TOOL): scripts/embed.c $(HOST_CONFIG) | $(BUILD_DIR)
-	$(HOST_CC) -O2 $(HOST_CFLAGS_ZLIB) -o $@ $< $(HOST_LIBS_ZLIB)
+$(EMBED_TOOL): scripts/embed.cpp $(HOST_CONFIG) | $(BUILD_DIR)
+	$(HOST_CXX) -std=c++23 -fno-exceptions -fno-rtti $(HOST_CXXFLAGS) -o $@ $<
+
+$(EMBED_LUA_BC): $(EMBED_TOOL) $(LUA_SOURCES) $(LUA_BC_CONFIG)
+	$(EMBED_TOOL) --table=psi_embedded_lua_bytecode_table --luac=$(LUAC) $(LUA_SOURCES) > $@
 
 $(EMBED_LUA): $(EMBED_TOOL) $(LUA_SOURCES) $(LUA_CONFIG)
-	$(EMBED_TOOL) $(LUA_SOURCES) > $@
+	$(EMBED_TOOL) --table=psi_embedded_lua_table --cold-section $(LUA_SOURCES) > $@
 
 $(EMBED_DOCS): $(EMBED_TOOL) $(DOC_SOURCES) $(DOCS_CONFIG)
-	$(EMBED_TOOL) --table=psi_embedded_docs_table --raw-keys $(DOC_SOURCES) > $@
+	$(EMBED_TOOL) --table=psi_embedded_docs_table --raw-keys --cold-section $(DOC_SOURCES) > $@
 
 $(EMBED_CA): $(EMBED_TOOL) $(EMBED_CA_FILE) $(CA_CONFIG)
-	$(EMBED_TOOL) --table=psi_embedded_ca_table --key=$(EMBED_CA_KEY) $(EMBED_CA_FILE) > $@
+	$(EMBED_TOOL) --table=psi_embedded_ca_table --key=$(EMBED_CA_KEY) --cold-section $(EMBED_CA_FILE) > $@
 
 # ---- Link ----
-.PHONY: check-curl-ca
-check-curl-ca:
-	@if printf '%s\n' "$(CURL_SSL_BACKENDS)" | grep -qi 'mbedTLS' && [ -z "$(CA_BUNDLE_FILE)" ] && [ -z "$(EMBED_CA_FILE)" ]; then \
-		echo "error: libcurl is built with mbedTLS but no CA bundle was configured"; \
-		echo "       set CA_BUNDLE_FILE, EMBED_CA_FILE, or rebuild libcurl with curl-config --ca"; \
-		exit 1; \
-	fi
-
-# Order-only so check-curl-ca's phony status doesn't relink every build.
-$(TARGET): $(OBJECTS) $(GEN_OBJECTS) $(LINK_CONFIG) | check-curl-ca $(BUILD_DIR)
-	$(CC) $(LDFLAGS) $(RPATH_LDFLAGS) -o $@ $(OBJECTS) $(GEN_OBJECTS) $(LOCAL_LDFLAGS)
+$(TARGET): $(OBJECTS) $(GEN_OBJECTS) $(LINK_CONFIG) | $(BUILD_DIR)
+	$(CXX) $(LDFLAGS) $(RPATH_LDFLAGS) -o $@ $(OBJECTS) $(GEN_OBJECTS) $(LOCAL_LDFLAGS)
 
 # ---- Install / clean ----
 install: $(TARGET)
 	$(INSTALL_DIR) $(DESTDIR)$(BINDIR) $(DESTDIR)$(INCLUDEDIR)/psi $(DESTDIR)$(SHAREDIR)/psi $(DESTDIR)$(MAN1DIR)
 	$(INSTALL_PROGRAM) $(TARGET) $(DESTDIR)$(BINDIR)/psi
-	$(INSTALL_DATA) include/psi/*.h $(DESTDIR)$(INCLUDEDIR)/psi/
+	$(INSTALL_DATA) include/psi/*.hpp $(DESTDIR)$(INCLUDEDIR)/psi/
 	$(INSTALL_DATA) lua/boot.lua $(DESTDIR)$(SHAREDIR)/boot.lua
 	cd lua && find psi -type d -exec $(INSTALL_DIR) '$(DESTDIR)$(SHAREDIR)'/{} \;
 	cd lua && find psi -type f -name '*.lua' -exec $(INSTALL_DATA) {} '$(DESTDIR)$(SHAREDIR)'/{} \;
@@ -253,7 +224,7 @@ install: $(TARGET)
 clean:
 	rm -rf $(BUILD_DIR)
 
-# ---- Lint / static analysis ----
+# ---- Lint / format ----
 lint-lua:
 	$(STYLUA) --check lua
 	$(LUACHECK) lua
@@ -261,61 +232,25 @@ lint-lua:
 format-lua:
 	$(STYLUA) lua
 
-format-c:
-	$(CLANG_FORMAT) -i $(C_FORMAT_FILES)
+format-cpp:
+	$(CLANG_FORMAT) -i $(CPP_FORMAT_FILES)
 
-check-format-c:
-	$(CLANG_FORMAT) --dry-run --Werror $(C_FORMAT_FILES)
+check-format-cpp:
+	$(CLANG_FORMAT) --dry-run --Werror $(CPP_FORMAT_FILES)
 
-format: format-lua format-c
-
-analyze-cppcheck:
-	$(CPPCHECK) --enable=all --inconclusive --std=c89 \
-		--suppressions-list=.cppcheck-suppressions \
-		--error-exitcode=1 \
-		-I include --quiet src/
-
-GCC_ANALYZE_DIR ?= $(BUILD_DIR)-analyze-gcc
-SCAN_BUILD_DIR ?= $(BUILD_DIR)-analyze-scan
-SCAN_BUILD_RESULTS_DIR ?= $(SCAN_BUILD_DIR)-results
-
-analyze-gcc:
-	$(MAKE) BUILD_DIR="$(GCC_ANALYZE_DIR)" clean
-	$(MAKE) BUILD_DIR="$(GCC_ANALYZE_DIR)" CFLAGS="-O2 -fanalyzer"
-
-analyze-scan-build:
-	$(MAKE) BUILD_DIR="$(SCAN_BUILD_DIR)" clean
-	rm -rf "$(SCAN_BUILD_RESULTS_DIR)"
-	$(SCAN_BUILD) --status-bugs \
-		--intercept-first \
-		--use-cc=$(SCAN_BUILD_CC) \
-		--use-analyzer=$(SCAN_BUILD_ANALYZER) \
-		--output="$(SCAN_BUILD_RESULTS_DIR)" \
-		$(MAKE) BUILD_DIR="$(SCAN_BUILD_DIR)" CC=$(SCAN_BUILD_CC) HOST_CC=$(SCAN_BUILD_CC)
-
-analyze-infer: $(OBJECTS)
-
-analyze: analyze-cppcheck analyze-gcc
-
-lint-c: analyze
-lint:   lint-lua lint-c
+format: format-lua format-cpp
 
 check-build-configs:
 	sh tests/build_configs.sh
 
-# Regenerate the @generated:* regions in README.md / docs/*.md and emit psi.1.
-# Source of truth: lua/psi/{slash_commands,keybindings,api_registry,tools/*}.lua,
-# src/runtime/cli.c (argtable3 calls), src/lua/vm.c (PSI_REG calls).
 docs: $(TARGET)
 	./$(TARGET) --eval 'dofile("scripts/gen-docs.lua")'
 
-# Drift check: regenerate, then assert nothing changed under version control.
-# Runs in CI alongside analyze.
 check-docs: $(TARGET)
 	./$(TARGET) --eval 'dofile("scripts/gen-docs.lua")'
 	@if ! git diff --quiet -- README.md docs/ psi.1; then \
 		echo ""; \
-		echo "ERROR: generated docs are out of sync with their Lua/C sources."; \
+		echo "ERROR: generated docs are out of sync with their Lua/C++ sources."; \
 		echo "Run 'make docs' and commit the result."; \
 		echo ""; \
 		git --no-pager diff --stat -- README.md docs/ psi.1; \
@@ -323,6 +258,5 @@ check-docs: $(TARGET)
 	fi
 
 .PHONY: all clean install \
-        lint lint-lua lint-c format format-lua format-c check-format-c \
-        analyze analyze-cppcheck analyze-gcc analyze-scan-build analyze-infer \
+        lint-lua format format-lua format-cpp check-format-cpp \
         check-build-configs docs check-docs
