@@ -60,17 +60,25 @@
         uz801Cflags = "-O3 -mcpu=cortex-a53+crc+nocrypto -mtune=cortex-a53";
         nativeCflags = "-O3";
 
+        # Unpacked Lua 5.5 source tree compiled directly inside Zig's Clang toolchain
+        # so Lua inherits exact target/CPU flags and participates in cross-TU LLVM LTO.
+        luaSrcDir = pkgs.runCommand "lua-5.5-src" { } ''
+          mkdir -p "$out"
+          tar -xf "${pkgs.lua5_5.src}" --strip-components=1 -C "$out"
+        '';
+
         libghosttyVtFor =
           {
+            isCross ? false,
             zigTarget ? null,
             zigCpu ? null,
           }:
-          if zigTarget == null && zigCpu == null then
+          if !isCross && zigCpu == null then
             pkgs.libghostty-vt
           else
             pkgs.libghostty-vt.overrideAttrs (old: {
               pname = "libghostty-vt-uz801";
-              dontFixup = zigTarget != null;
+              dontFixup = isCross;
               zigBuildFlags = [
                 "--system"
                 "${old.deps}"
@@ -131,32 +139,17 @@
               };
             });
 
-        luaStaticSpeedFor =
-          {
-            p,
-            cflags ? nativeCflags,
-          }:
-          (p.lua5_5.override { staticOnly = true; }).overrideAttrs (old: {
-            postPatch = (old.postPatch or "") + ''
-              substituteInPlace src/luaconf.h \
-                --replace-fail "#define LUA_ROOT  \"$out/\"" \
-                               "#define LUA_ROOT  \"./\""
-            '';
-            env = (old.env or { }) // {
-              NIX_CFLAGS_COMPILE = "${old.env.NIX_CFLAGS_COMPILE or ""} ${cflags}";
-            };
-          });
-
-        libeditSpeedFor =
-          {
-            p,
-            cflags ? nativeCflags,
-          }:
-          p.libedit.overrideAttrs (old: {
-            env = (old.env or { }) // {
-              NIX_CFLAGS_COMPILE = "${old.env.NIX_CFLAGS_COMPILE or ""} ${cflags}";
-            };
-          });
+        defaultZigTargetFor =
+          targetPkgs:
+          if targetPkgs.stdenv.hostPlatform.isLinux then
+            if targetPkgs.stdenv.hostPlatform.isAarch64 then
+              "aarch64-linux-gnu.2.38"
+            else if targetPkgs.stdenv.hostPlatform.isx86_64 then
+              "x86_64-linux-gnu.2.38"
+            else
+              null
+          else
+            null;
 
         # ---- Zig package builder ----
 
@@ -164,42 +157,35 @@
           {
             targetPkgs,
             cflags ? nativeCflags,
-            zigTarget ? null,
+            isCross ? false,
+            zigTarget ? defaultZigTargetFor targetPkgs,
             zigCpu ? null,
             optimize ? "ReleaseFast",
+            enablePgo ? false,
             extraMeta ? { },
             runPassthruTests ? true,
           }:
           let
-            ghosttyVtPkg = libghosttyVtFor { inherit zigTarget zigCpu; };
-            luaPkg = luaStaticSpeedFor {
-              p = targetPkgs;
-              inherit cflags;
-            };
-            mbedtlsPkg = mbedtlsSpeedFor {
-              p = targetPkgs;
-              inherit cflags;
+            doPgo = enablePgo && !isCross && isLinux;
+            ghosttyVtPkg = libghosttyVtFor {
+              inherit isCross zigCpu;
+              zigTarget = if isCross then "aarch64-linux-gnu" else null;
             };
             curlPkg = curlSpeedWithMbedtls {
               p = targetPkgs;
               inherit cflags;
             };
-            editPkg = libeditSpeedFor {
-              p = targetPkgs;
-              inherit cflags;
-            };
-            isCross = zigTarget != null;
+            curlSoname = "${lib.getLib curlPkg}/lib/${
+              if targetPkgs.stdenv.hostPlatform.isDarwin then "libcurl.4.dylib" else "libcurl.so.4"
+            }";
             psiHelpers = pkgs.callPackage ./nix/with-plugins.nix { };
             runtimeLibPath = lib.makeLibraryPath (
-              [
-                curlPkg
-                mbedtlsPkg
-                editPkg
-                targetPkgs.ncurses
-              ]
-              ++ lib.optionals targetPkgs.stdenv.hostPlatform.isLinux [ targetPkgs.glibc ]
+              lib.optionals targetPkgs.stdenv.hostPlatform.isLinux [ targetPkgs.glibc ]
             );
             gitRev = self.shortRev or self.dirtyShortRev or "unknown";
+            elfInterp = "${targetPkgs.glibc}/lib/${
+              if targetPkgs.stdenv.hostPlatform.isAarch64 then "ld-linux-aarch64.so.1" else "ld-linux-x86-64.so.2"
+            }";
 
             unwrapped = pkgs.stdenvNoCC.mkDerivation (finalAttrs: {
               pname = "psi";
@@ -208,8 +194,10 @@
 
               nativeBuildInputs = [
                 pkgs.zig_0_16
+                pkgs.lua5_5
               ]
-              ++ lib.optionals isLinux [ pkgs.patchelf ];
+              ++ lib.optionals isLinux [ pkgs.patchelf ]
+              ++ lib.optionals doPgo [ pkgs.llvmPackages_21.llvm ];
 
               dontConfigure = true;
               dontFixup = isCross;
@@ -224,23 +212,130 @@
                 if [ ! -d "$ghostty_inc" ]; then
                   ghostty_inc="${ghosttyVtPkg}/include"
                 fi
-                zig build \
-                  --prefix "$out" \
-                  -Doptimize=${optimize} \
-                  ${lib.optionalString (zigTarget != null) "-Dtarget=${zigTarget}"} \
-                  ${lib.optionalString (zigCpu != null) "-Dcpu=${zigCpu}"} \
-                  -Dversion="${finalAttrs.version}" \
-                  -Dgit-commit="${gitRev}" \
-                  -Dlua-boot-file="$out/share/psi/boot.lua" \
-                  -Dca-bundle-file="${targetPkgs.cacert}/etc/ssl/certs/ca-bundle.crt" \
-                  -Dghostty-vt-include="$ghostty_inc" \
-                  -Dghostty-vt-static-lib="${lib.getDev ghosttyVtPkg}/lib/libghostty-vt.a" \
-                  -Dlua-include="${lib.getDev luaPkg}/include" \
-                  -Dlua-static-lib="${lib.getLib luaPkg}/lib/liblua.a" \
-                  -Dcurl-include="${lib.getDev curlPkg}/include" \
-                  -Dcurl-lib-dir="${lib.getLib curlPkg}/lib" \
-                  -Dedit-include="${lib.getDev editPkg}/include" \
-                  -Dedit-lib-dir="${lib.getLib editPkg}/lib"
+
+                common_flags=(
+                  -Doptimize=${optimize}
+                  ${lib.optionalString (zigTarget != null) "-Dtarget=${zigTarget}"}
+                  ${lib.optionalString (zigCpu != null) "-Dcpu=${zigCpu}"}
+                  -Dversion="${finalAttrs.version}"
+                  -Dgit-commit="${gitRev}"
+                  -Dlua-boot-file=""
+                  -Dca-bundle-file="${targetPkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+                  -Dluac="${pkgs.lua5_5}/bin/luac"
+                  -Dlua-src="${luaSrcDir}/src"
+                  -Dghostty-vt-include="$ghostty_inc"
+                  -Dghostty-vt-static-lib="${lib.getDev ghosttyVtPkg}/lib/libghostty-vt.a"
+                  -Dcurl-include="${lib.getDev curlPkg}/include"
+                  -Dcurl-soname="${curlSoname}"
+                )
+
+                ${
+                  if doPgo then
+                    ''
+                      # ---- Stage 1: instrumented build for LLVM PGO profile collection ----
+                      shopt -s nullglob
+                      pgo_rt_candidates=("${pkgs.llvmPackages_21.compiler-rt}"/lib/linux/libclang_rt.profile-*.a)
+                      pgo_rt_lib="''${pgo_rt_candidates[0]:-}"
+                      test -n "$pgo_rt_lib"
+                      pgo_stage1="$TMPDIR/pgo-stage1"
+                      pgo_raw="$TMPDIR/pgo-raw"
+                      pgo_home="$TMPDIR/pgo-home"
+                      mkdir -p "$pgo_raw" "$pgo_home"
+
+                      zig build \
+                        --prefix "$pgo_stage1" \
+                        -Dlto=false \
+                        -Dlua-pgo-generate="$pgo_raw" \
+                        -Dpgo-rt-lib="$pgo_rt_lib" \
+                        "''${common_flags[@]}"
+
+                      patchelf \
+                        --set-interpreter "${elfInterp}" \
+                        --set-rpath "${runtimeLibPath}" \
+                        "$pgo_stage1/bin/psi"
+
+                      # ---- Train on deterministic offline workload ----
+                      export HOME="$pgo_home"
+                      export XDG_CONFIG_HOME="$pgo_home/config"
+                      export XDG_STATE_HOME="$pgo_home/state"
+                      export XDG_CACHE_HOME="$pgo_home/cache"
+                      mkdir -p "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME"
+                      export LLVM_PROFILE_FILE="$pgo_raw/psi-%p-%m.profraw"
+
+                      "$pgo_stage1/bin/psi" --version >/dev/null
+                      "$pgo_stage1/bin/psi" --no-extensions --eval 'return 1' >/dev/null
+
+                      "$pgo_stage1/bin/psi" --no-extensions --eval '
+                        local obj = { id = "msg_pgo", role = "assistant", content = {}, meta = { ok = true, n = 42.5 } }
+                        for i = 1, 20 do
+                          obj.content[i] = { type = "text", text = "hello world " .. i .. " \n\t\"" }
+                        end
+                        for i = 1, 1000 do
+                          local s = psi.json_encode(obj)
+                          local d = psi.json_decode(s)
+                          assert(#d.content == 20)
+                        end
+                        local line = "\27[38;2;255;128;0mHello \27]8;;https://example.com\7World\27]8;;\7 中文字体 😀 क्ष्ण " .. string.rep("abcde ", 40) .. "\27[0m"
+                        for i = 1, 400 do
+                          local w = psi.tui_text_visible_width(line)
+                          local st = psi.tui_text_strip_ansi(line)
+                          local bi = psi.tui_text_byte_index_for_width(line, 40)
+                          local wr = psi.tui_text_wrap_ansi(line, 40)
+                          assert(w > 0 and #st > 0 and bi > 0 and #wr > 1)
+                        end
+                        local md_mod = require("psi.tui_components.markdown")
+                        if md_mod and md_mod.new then
+                          local md = md_mod.new("# Heading\n\nSome **bold** and `code`.\n\n```lua\nlocal x = 1 + 2\n```\n")
+                          for i = 1, 40 do
+                            md:set_text("# Heading " .. i .. "\n\nStreaming **markdown** paragraph " .. string.rep("word ", 20) .. "\n```zig\nconst a: u32 = 42;\n```\n")
+                            md:render(80)
+                          end
+                        end
+                        local tmp_file = psi.tempfile_path("pgo-slice-")
+                        local lines = {}
+                        for i = 1, 3000 do lines[i] = "line " .. i .. " sample content for slice scanning" end
+                        psi.file_write(tmp_file, table.concat(lines, "\n") .. "\n")
+                        for off = 0, 2000, 500 do
+                          local sl = psi.read_file_slice(tmp_file, off, 200)
+                          assert(sl and sl.total_lines == 3000)
+                        end
+                        local sess_file = psi.tempfile_path("pgo-sess-")
+                        local rows = {}
+                        for i = 1, 200 do
+                          psi.session_append("user", "prompt " .. i .. " " .. string.rep("tok ", 10))
+                          psi.session_append("assistant", "reply " .. i .. " " .. string.rep("ans ", 10))
+                          rows[i] = psi.json_encode({ type = "message", timestamp = "2026-12-02T00:00:00Z", id = i })
+                        end
+                        psi.file_write(sess_file, table.concat(rows, "\n") .. "\n")
+                        for i = 1, 200 do
+                          local ok, t, ts = psi._json_session_index(rows[i])
+                          assert(ok and t == "message" and ts ~= nil)
+                        end
+                        assert(psi.session_keep_recent_by_tokens(200) >= 0)
+                        return "pgo-train-ok"
+                      ' >/dev/null
+
+                      shopt -s nullglob
+                      profraw_files=("$pgo_raw"/*.profraw)
+                      echo "PGO collected ''${#profraw_files[@]} profraw profile(s)"
+                      test "''${#profraw_files[@]}" -gt 0
+                      llvm-profdata merge -output="$TMPDIR/lua.profdata" "''${profraw_files[@]}"
+
+                      # ---- Stage 2: PGO + full cross-TU LLVM LTO ----
+                      zig build \
+                        --prefix "$out" \
+                        -Dlto=true \
+                        -Dlua-pgo-use="$TMPDIR/lua.profdata" \
+                        "''${common_flags[@]}"
+                    ''
+                  else
+                    ''
+                      zig build \
+                        --prefix "$out" \
+                        -Dlto=true \
+                        "''${common_flags[@]}"
+                    ''
+                }
                 runHook postBuild
               '';
 
@@ -253,9 +348,7 @@
 
                 ${lib.optionalString isLinux ''
                   patchelf \
-                    --set-interpreter "${targetPkgs.glibc}/lib/${
-                      if targetPkgs.stdenv.hostPlatform.isAarch64 then "ld-linux-aarch64.so.1" else "ld-linux-x86-64.so.2"
-                    }" \
+                    --set-interpreter "${elfInterp}" \
                     --set-rpath "${runtimeLibPath}" \
                     "$out/bin/psi"
                 ''}
@@ -328,19 +421,24 @@
           in
           if isCross then unwrapped else psiHelpers.addWithPlugins unwrapped;
 
-        # UZ801 target packages: cross-compiled from x86_64-linux or native on aarch64-linux.
+        # UZ801 target packages: cross-compiled from x86_64-linux or natively built
+        # on aarch64-linux (always pinned to cortex_a53+crc-crypto, never native).
+        # Native aarch64-linux builds also run two-stage LLVM PGO + cross-TU LTO.
         uz801Packages = lib.optionalAttrs isLinux (
           let
-            uz801TargetPkgs = if system == "aarch64-linux" then pkgs else pkgs.pkgsCross.aarch64-multiplatform;
+            isCrossUz801 = system != "aarch64-linux";
+            uz801TargetPkgs = if isCrossUz801 then pkgs.pkgsCross.aarch64-multiplatform else pkgs;
           in
           {
             psi-uz801 = mkPsiZig {
               targetPkgs = uz801TargetPkgs;
               cflags = uz801Cflags;
-              zigTarget = if system == "aarch64-linux" then null else "aarch64-linux-gnu";
+              isCross = isCrossUz801;
+              zigTarget = "aarch64-linux-gnu.2.38";
               zigCpu = "cortex_a53+crc-crypto";
               optimize = "ReleaseFast";
-              runPassthruTests = system == "aarch64-linux";
+              enablePgo = !isCrossUz801;
+              runPassthruTests = !isCrossUz801;
               extraMeta = {
                 description = "psi coding agent tuned for Yiming UZ801 MSM8916 Cortex-A53 r0p0 (fp+asimd+crc32, no crypto)";
                 platforms = [
@@ -349,69 +447,47 @@
                 ];
               };
             };
+            psi-pgo = mkPsiZig {
+              targetPkgs = pkgs;
+              enablePgo = true;
+              extraMeta = {
+                description = "psi coding agent (ReleaseFast + two-stage LLVM PGO + cross-TU LTO)";
+              };
+            };
           }
         );
 
         devGhosttyVt = pkgs.libghostty-vt;
-        devLua = luaStaticSpeedFor { p = pkgs; };
         devCurl = curlSpeedWithMbedtls { p = pkgs; };
-        devEdit = libeditSpeedFor { p = pkgs; };
-        devMbedtls = mbedtlsSpeedFor { p = pkgs; };
-        devRuntimeLibPath = lib.makeLibraryPath (
-          [
-            devCurl
-            devMbedtls
-            devEdit
-            pkgs.ncurses
-          ]
-          ++ lib.optionals isLinux [ pkgs.glibc ]
-        );
+        devCurlSoname = "${lib.getLib devCurl}/lib/${
+          if pkgs.stdenv.hostPlatform.isDarwin then "libcurl.4.dylib" else "libcurl.so.4"
+        }";
+        devRuntimeLibPath = lib.makeLibraryPath (lib.optionals isLinux [ pkgs.glibc ]);
 
         benchNativeHelper = pkgs.writeShellApplication {
           name = "psi-build-native";
           runtimeInputs = [
             pkgs.zig_0_16
-            pkgs.gcc
-            pkgs.gnumake
-            pkgs.gnutar
-            pkgs.gzip
-            pkgs.coreutils
+            pkgs.lua5_5
             pkgs.patchelf
           ];
           text = ''
             set -euo pipefail
-            export NIX_ENFORCE_NO_NATIVE=0
             out_dir="''${1:-zig-out-native}"
-            lua_build_dir="''${TMPDIR:-/tmp}/psi-lua-native-build"
-            mkdir -p "$lua_build_dir"
-            if [ ! -f "$lua_build_dir/liblua.a" ]; then
-              rm -rf "$lua_build_dir/src"
-              mkdir -p "$lua_build_dir/src"
-              if [ -d "${pkgs.lua5_5.src}" ]; then
-                cp -r "${pkgs.lua5_5.src}/." "$lua_build_dir/src/"
-              else
-                tar -xf "${pkgs.lua5_5.src}" --strip-components=1 -C "$lua_build_dir/src"
-              fi
-              chmod -R u+w "$lua_build_dir/src"
-              make -C "$lua_build_dir/src/src" -j"$(nproc)" \
-                CC="gcc" \
-                MYCFLAGS="-O3 -march=native -mtune=native -DLUA_USE_LINUX" \
-                liblua.a
-              cp "$lua_build_dir/src/src/liblua.a" "$lua_build_dir/liblua.a"
-            fi
             zig build \
               --prefix "$out_dir" \
               -Doptimize=ReleaseFast \
+              -Dlto=true \
               -Dcpu=native \
+              ${lib.optionalString (defaultZigTargetFor pkgs != null) "-Dtarget=${defaultZigTargetFor pkgs}"} \
+              -Dlua-boot-file="" \
               -Dca-bundle-file="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt" \
+              -Dluac="${pkgs.lua5_5}/bin/luac" \
+              -Dlua-src="${luaSrcDir}/src" \
               -Dghostty-vt-include="${lib.getDev devGhosttyVt}/include" \
               -Dghostty-vt-static-lib="${lib.getDev devGhosttyVt}/lib/libghostty-vt.a" \
-              -Dlua-include="${lib.getDev devLua}/include" \
-              -Dlua-static-lib="$lua_build_dir/liblua.a" \
               -Dcurl-include="${lib.getDev devCurl}/include" \
-              -Dcurl-lib-dir="${lib.getLib devCurl}/lib" \
-              -Dedit-include="${lib.getDev devEdit}/include" \
-              -Dedit-lib-dir="${lib.getLib devEdit}/lib"
+              -Dcurl-soname="${devCurlSoname}"
             ${lib.optionalString isLinux ''
               patchelf \
                 --set-interpreter "${pkgs.glibc}/lib/${
@@ -420,7 +496,7 @@
                 --set-rpath "${devRuntimeLibPath}" \
                 "$out_dir/bin/psi"
             ''}
-            echo "Built native -Dcpu=native / -march=native binary at: $out_dir/bin/psi"
+            echo "Built native -Dcpu=native + LTO + precompiled bytecode binary at: $out_dir/bin/psi"
           '';
         };
         luacheckBin = pkgs.writeShellApplication {
@@ -444,6 +520,7 @@
         devShells.default = pkgs.mkShell {
           packages = [
             pkgs.zig_0_16
+            pkgs.lua5_5
             pkgs.pkg-config
             pkgs.fd
             pkgs.ripgrep
@@ -458,15 +535,13 @@
             ]))
             benchNativeHelper
             devGhosttyVt
-            devLua
             devCurl
-            devEdit
           ];
 
           shellHook = ''
             export PSI_LUA_BOOT_FILE="$PWD/lua/boot.lua"
             export PSI_CA_BUNDLE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-            export PSI_ZIG_DEP_FLAGS="-Dca-bundle-file=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt -Dghostty-vt-include=${lib.getDev devGhosttyVt}/include -Dghostty-vt-static-lib=${lib.getDev devGhosttyVt}/lib/libghostty-vt.a -Dlua-include=${lib.getDev devLua}/include -Dlua-static-lib=${lib.getLib devLua}/lib/liblua.a -Dcurl-include=${lib.getDev devCurl}/include -Dcurl-lib-dir=${lib.getLib devCurl}/lib -Dedit-include=${lib.getDev devEdit}/include -Dedit-lib-dir=${lib.getLib devEdit}/lib"
+            export PSI_ZIG_DEP_FLAGS="-Dca-bundle-file=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt -Dluac=${pkgs.lua5_5}/bin/luac -Dlua-src=${luaSrcDir}/src -Dghostty-vt-include=${lib.getDev devGhosttyVt}/include -Dghostty-vt-static-lib=${lib.getDev devGhosttyVt}/lib/libghostty-vt.a -Dcurl-include=${lib.getDev devCurl}/include -Dcurl-soname=${devCurlSoname}"
           '';
         };
       }
