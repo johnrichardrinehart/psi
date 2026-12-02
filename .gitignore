@@ -1,6 +1,7 @@
 build/
 build-*/
 build-configs/
+/target/
 result
 result-*
 
