@@ -13,6 +13,10 @@ const HTTP_IDLE_TIMEOUT_DEFAULT_MS: c_long = 300000;
 const HTTP_TCP_KEEPIDLE_SECS: c_long = 30;
 const HTTP_TCP_KEEPINTVL_SECS: c_long = 15;
 
+const RTLD_LAZY: c_int = 1;
+
+extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
+extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 extern "c" fn pthread_mutex_init(m: *std.c.pthread_mutex_t, attr: ?*const anyopaque) c_int;
@@ -32,9 +36,60 @@ const Timeval = extern struct {
     tv_usec: c_long,
 };
 
+/// Dynamically loaded libcurl API table.
+/// Loaded lazily on the first HTTP request so startup (--version, --eval, TUI)
+/// never loads libcurl, libmbedtls, or zlib through ld.so.
+const CurlApi = struct {
+    global_init: *const fn (c_long) callconv(.c) c.CURLcode,
+    share_init: *const fn () callconv(.c) ?*c.CURLSH,
+    share_setopt: *const fn (?*c.CURLSH, c.CURLSHoption, ...) callconv(.c) c.CURLSHcode,
+    share_cleanup: *const fn (?*c.CURLSH) callconv(.c) c.CURLSHcode,
+    easy_init: *const fn () callconv(.c) ?*c.CURL,
+    easy_setopt: *const fn (?*c.CURL, c.CURLoption, ...) callconv(.c) c.CURLcode,
+    easy_perform: *const fn (?*c.CURL) callconv(.c) c.CURLcode,
+    easy_getinfo: *const fn (?*c.CURL, c.CURLINFO, ...) callconv(.c) c.CURLcode,
+    easy_cleanup: *const fn (?*c.CURL) callconv(.c) void,
+    easy_strerror: *const fn (c.CURLcode) callconv(.c) [*:0]const u8,
+    slist_append: *const fn (?*c.struct_curl_slist, [*:0]const u8) callconv(.c) ?*c.struct_curl_slist,
+    slist_free_all: *const fn (?*c.struct_curl_slist) callconv(.c) void,
+
+    fn loadSym(comptime T: type, handle: *anyopaque, name: [:0]const u8) ?T {
+        const ptr = dlsym(handle, name.ptr) orelse return null;
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn load() ?CurlApi {
+        @branchHint(.cold);
+        var handle: ?*anyopaque = null;
+        if (build_options.curl_soname.len > 0) {
+            const soname: [:0]const u8 = build_options.curl_soname;
+            handle = dlopen(soname.ptr, RTLD_LAZY);
+        }
+        if (handle == null) {
+            handle = dlopen("libcurl.so.4", RTLD_LAZY) orelse dlopen("libcurl.dylib", RTLD_LAZY);
+        }
+        const h = handle orelse return null;
+        return .{
+            .global_init = loadSym(*const fn (c_long) callconv(.c) c.CURLcode, h, "curl_global_init") orelse return null,
+            .share_init = loadSym(*const fn () callconv(.c) ?*c.CURLSH, h, "curl_share_init") orelse return null,
+            .share_setopt = loadSym(*const fn (?*c.CURLSH, c.CURLSHoption, ...) callconv(.c) c.CURLSHcode, h, "curl_share_setopt") orelse return null,
+            .share_cleanup = loadSym(*const fn (?*c.CURLSH) callconv(.c) c.CURLSHcode, h, "curl_share_cleanup") orelse return null,
+            .easy_init = loadSym(*const fn () callconv(.c) ?*c.CURL, h, "curl_easy_init") orelse return null,
+            .easy_setopt = loadSym(*const fn (?*c.CURL, c.CURLoption, ...) callconv(.c) c.CURLcode, h, "curl_easy_setopt") orelse return null,
+            .easy_perform = loadSym(*const fn (?*c.CURL) callconv(.c) c.CURLcode, h, "curl_easy_perform") orelse return null,
+            .easy_getinfo = loadSym(*const fn (?*c.CURL, c.CURLINFO, ...) callconv(.c) c.CURLcode, h, "curl_easy_getinfo") orelse return null,
+            .easy_cleanup = loadSym(*const fn (?*c.CURL) callconv(.c) void, h, "curl_easy_cleanup") orelse return null,
+            .easy_strerror = loadSym(*const fn (c.CURLcode) callconv(.c) [*:0]const u8, h, "curl_easy_strerror") orelse return null,
+            .slist_append = loadSym(*const fn (?*c.struct_curl_slist, [*:0]const u8) callconv(.c) ?*c.struct_curl_slist, h, "curl_slist_append") orelse return null,
+            .slist_free_all = loadSym(*const fn (?*c.struct_curl_slist) callconv(.c) void, h, "curl_slist_free_all") orelse return null,
+        };
+    }
+};
+
 var g_init_lock: std.c.pthread_mutex_t = .{};
 var g_initialized: bool = false;
 var g_init_ok: bool = false;
+var g_curl: ?CurlApi = null;
 var g_share: ?*c.CURLSH = null;
 var g_share_locks: [c.CURL_LOCK_DATA_LAST]std.c.pthread_mutex_t = [_]std.c.pthread_mutex_t{.{}} ** c.CURL_LOCK_DATA_LAST;
 
@@ -55,6 +110,13 @@ fn shareUnlockCb(_: ?*c.CURL, data: c.curl_lock_data, _: ?*anyopaque) callconv(.
     }
 }
 
+fn getCurlApi() ?*const CurlApi {
+    if (globalInit()) {
+        if (g_curl) |*api| return api;
+    }
+    return null;
+}
+
 pub fn globalInit() bool {
     _ = pthread_mutex_lock(&g_init_lock);
     defer _ = pthread_mutex_unlock(&g_init_lock);
@@ -62,22 +124,27 @@ pub fn globalInit() bool {
     if (g_initialized) return g_init_ok;
     g_initialized = true;
 
-    if (c.curl_global_init(c.CURL_GLOBAL_DEFAULT) != c.CURLE_OK) {
+    const api = CurlApi.load() orelse {
+        g_init_ok = false;
+        return false;
+    };
+    if (api.global_init(c.CURL_GLOBAL_DEFAULT) != c.CURLE_OK) {
         g_init_ok = false;
         return false;
     }
+    g_curl = api;
     g_init_ok = true;
 
     for (&g_share_locks) |*mu| {
         if (pthread_mutex_init(mu, null) != 0) return true;
     }
-    const share = c.curl_share_init() orelse return true;
-    if (c.curl_share_setopt(share, c.CURLSHOPT_LOCKFUNC, @as(*const anyopaque, @ptrCast(&shareLockCb))) != c.CURLSHE_OK or
-        c.curl_share_setopt(share, c.CURLSHOPT_UNLOCKFUNC, @as(*const anyopaque, @ptrCast(&shareUnlockCb))) != c.CURLSHE_OK or
-        c.curl_share_setopt(share, c.CURLSHOPT_SHARE, @as(c_long, c.CURL_LOCK_DATA_SSL_SESSION)) != c.CURLSHE_OK or
-        c.curl_share_setopt(share, c.CURLSHOPT_SHARE, @as(c_long, c.CURL_LOCK_DATA_CONNECT)) != c.CURLSHE_OK)
+    const share = api.share_init() orelse return true;
+    if (api.share_setopt(share, c.CURLSHOPT_LOCKFUNC, @as(*const anyopaque, @ptrCast(&shareLockCb))) != c.CURLSHE_OK or
+        api.share_setopt(share, c.CURLSHOPT_UNLOCKFUNC, @as(*const anyopaque, @ptrCast(&shareUnlockCb))) != c.CURLSHE_OK or
+        api.share_setopt(share, c.CURLSHOPT_SHARE, @as(c_long, c.CURL_LOCK_DATA_SSL_SESSION)) != c.CURLSHE_OK or
+        api.share_setopt(share, c.CURLSHOPT_SHARE, @as(c_long, c.CURL_LOCK_DATA_CONNECT)) != c.CURLSHE_OK)
     {
-        _ = c.curl_share_cleanup(share);
+        _ = api.share_cleanup(share);
         return true;
     }
     g_share = share;
@@ -108,7 +175,7 @@ fn resolveCaBundlePath() ?[*:0]const u8 {
     return null;
 }
 
-fn configureTls(handle: *c.CURL) void {
+fn configureTls(api: *const CurlApi, handle: *c.CURL) void {
     _ = pthread_mutex_lock(&g_init_lock);
     if (!g_tls_resolved) {
         g_tls_resolved = true;
@@ -120,7 +187,7 @@ fn configureTls(handle: *c.CURL) void {
     _ = pthread_mutex_unlock(&g_init_lock);
 
     if (bundle) |b| {
-        _ = c.curl_easy_setopt(handle, c.CURLOPT_CAINFO, b.ptr);
+        _ = api.easy_setopt(handle, c.CURLOPT_CAINFO, b.ptr);
     }
 }
 
@@ -128,7 +195,6 @@ fn envLong(name: [:0]const u8, fallback: c_long) c_long {
     const raw = getenv(name.ptr) orelse return fallback;
     const s = std.mem.span(raw);
     if (s.len == 0) return fallback;
-    // Match strtol prefix behavior for positive numbers
     var end: usize = 0;
     while (end < s.len and (s[end] == ' ' or s[end] == '\t')) : (end += 1) {}
     const start = end;
@@ -158,25 +224,25 @@ fn idleTimeoutSecs() c_long {
     return secs;
 }
 
-fn configureResilience(handle: *c.CURL) void {
+fn configureResilience(api: *const CurlApi, handle: *c.CURL) void {
     const connect_ms = envLong("PSI_HTTP_CONNECT_TIMEOUT_MS", HTTP_CONNECT_TIMEOUT_DEFAULT_MS);
     if (connect_ms > 0) {
-        _ = c.curl_easy_setopt(handle, c.CURLOPT_CONNECTTIMEOUT_MS, connect_ms);
+        _ = api.easy_setopt(handle, c.CURLOPT_CONNECTTIMEOUT_MS, connect_ms);
     }
 
-    _ = c.curl_easy_setopt(handle, c.CURLOPT_TCP_KEEPALIVE, @as(c_long, 1));
-    _ = c.curl_easy_setopt(handle, c.CURLOPT_TCP_KEEPIDLE, HTTP_TCP_KEEPIDLE_SECS);
-    _ = c.curl_easy_setopt(handle, c.CURLOPT_TCP_KEEPINTVL, HTTP_TCP_KEEPINTVL_SECS);
+    _ = api.easy_setopt(handle, c.CURLOPT_TCP_KEEPALIVE, @as(c_long, 1));
+    _ = api.easy_setopt(handle, c.CURLOPT_TCP_KEEPIDLE, HTTP_TCP_KEEPIDLE_SECS);
+    _ = api.easy_setopt(handle, c.CURLOPT_TCP_KEEPINTVL, HTTP_TCP_KEEPINTVL_SECS);
 
     const idle_secs = idleTimeoutSecs();
     if (idle_secs > 0) {
-        _ = c.curl_easy_setopt(handle, c.CURLOPT_LOW_SPEED_LIMIT, HTTP_LOW_SPEED_LIMIT);
-        _ = c.curl_easy_setopt(handle, c.CURLOPT_LOW_SPEED_TIME, idle_secs);
+        _ = api.easy_setopt(handle, c.CURLOPT_LOW_SPEED_LIMIT, HTTP_LOW_SPEED_LIMIT);
+        _ = api.easy_setopt(handle, c.CURLOPT_LOW_SPEED_TIME, idle_secs);
     }
 
     const total_ms = envLong("PSI_HTTP_TOTAL_TIMEOUT_MS", 0);
     if (total_ms > 0) {
-        _ = c.curl_easy_setopt(handle, c.CURLOPT_TIMEOUT_MS, total_ms);
+        _ = api.easy_setopt(handle, c.CURLOPT_TIMEOUT_MS, total_ms);
     }
 }
 
@@ -191,8 +257,8 @@ fn xferinfoCb(
     return if (AbortSignal.isTriggered(sig)) 1 else 0;
 }
 
-fn slistAppendSafe(list: *?*c.struct_curl_slist, line: [*:0]const u8) bool {
-    const next = c.curl_slist_append(list.*, line) orelse return false;
+fn slistAppendSafe(api: *const CurlApi, list: *?*c.struct_curl_slist, line: [*:0]const u8) bool {
+    const next = api.slist_append(list.*, line) orelse return false;
     list.* = next;
     return true;
 }
@@ -206,10 +272,12 @@ const BufferedWriter = struct {
 fn bufferedWriteCb(contents: ?*anyopaque, size: usize, nmemb: usize, userp: ?*anyopaque) callconv(.c) usize {
     const buf: *BufferedWriter = @ptrCast(@alignCast(userp orelse return 0));
     const total = std.math.mul(usize, size, nmemb) catch {
+        @branchHint(.cold);
         buf.too_large = true;
         return 0;
     };
     if (total > HTTP_BUFFERED_MAX_BYTES or buf.data.items.len > HTTP_BUFFERED_MAX_BYTES - total) {
+        @branchHint(.cold);
         buf.too_large = true;
         return 0;
     }
@@ -233,63 +301,68 @@ pub fn requestBuffered(
     body: ?[]const u8,
     abort_signal: ?*const AbortSignal,
 ) BufferedResult {
-    if (!globalInit()) {
+    const api = getCurlApi() orelse {
+        @branchHint(.cold);
         return .{ .err = alloc.dupe(u8, "http init failed") catch &.{} };
-    }
-    const curl = c.curl_easy_init() orelse {
+    };
+    const curl = api.easy_init() orelse {
+        @branchHint(.cold);
         return .{ .err = alloc.dupe(u8, "curl_easy_init failed") catch &.{} };
     };
-    defer c.curl_easy_cleanup(curl);
+    defer api.easy_cleanup(curl);
 
     if (g_share) |sh| {
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_SHARE, sh);
+        _ = api.easy_setopt(curl, c.CURLOPT_SHARE, sh);
     }
 
     var slist: ?*c.struct_curl_slist = null;
-    defer if (slist != null) c.curl_slist_free_all(slist);
+    defer if (slist != null) api.slist_free_all(slist);
     for (headers) |hdr| {
-        if (!slistAppendSafe(&slist, hdr.ptr)) {
+        if (!slistAppendSafe(api, &slist, hdr.ptr)) {
+            @branchHint(.cold);
             return .{ .err = alloc.dupe(u8, "failed to append header") catch &.{} };
         }
     }
 
     var errbuf: [c.CURL_ERROR_SIZE]u8 = [_]u8{0} ** c.CURL_ERROR_SIZE;
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_URL, url.ptr);
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_ERRORBUFFER, &errbuf);
-    configureTls(curl);
-    configureResilience(curl);
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_HTTPHEADER, slist);
+    _ = api.easy_setopt(curl, c.CURLOPT_URL, url.ptr);
+    _ = api.easy_setopt(curl, c.CURLOPT_ERRORBUFFER, &errbuf);
+    configureTls(api, curl);
+    configureResilience(api, curl);
+    _ = api.easy_setopt(curl, c.CURLOPT_HTTPHEADER, slist);
     if (body) |b| {
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_POST, @as(c_long, 1));
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_POSTFIELDS, b.ptr);
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(b.len)));
+        _ = api.easy_setopt(curl, c.CURLOPT_POST, @as(c_long, 1));
+        _ = api.easy_setopt(curl, c.CURLOPT_POSTFIELDS, b.ptr);
+        _ = api.easy_setopt(curl, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(b.len)));
     }
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_XFERINFOFUNCTION, @as(*const anyopaque, @ptrCast(&xferinfoCb)));
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_XFERINFODATA, @as(?*anyopaque, @constCast(abort_signal)));
+    _ = api.easy_setopt(curl, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
+    _ = api.easy_setopt(curl, c.CURLOPT_XFERINFOFUNCTION, @as(*const anyopaque, @ptrCast(&xferinfoCb)));
+    _ = api.easy_setopt(curl, c.CURLOPT_XFERINFODATA, @as(?*anyopaque, @constCast(abort_signal)));
 
     var writer: BufferedWriter = .{ .alloc = alloc };
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_WRITEFUNCTION, @as(*const anyopaque, @ptrCast(&bufferedWriteCb)));
-    _ = c.curl_easy_setopt(curl, c.CURLOPT_WRITEDATA, @as(*anyopaque, @ptrCast(&writer)));
+    _ = api.easy_setopt(curl, c.CURLOPT_WRITEFUNCTION, @as(*const anyopaque, @ptrCast(&bufferedWriteCb)));
+    _ = api.easy_setopt(curl, c.CURLOPT_WRITEDATA, @as(*anyopaque, @ptrCast(&writer)));
 
-    const code = c.curl_easy_perform(curl);
+    const code = api.easy_perform(curl);
     var status_code: c_long = 0;
     if (code == c.CURLE_OK) {
-        _ = c.curl_easy_getinfo(curl, c.CURLINFO_RESPONSE_CODE, &status_code);
+        _ = api.easy_getinfo(curl, c.CURLINFO_RESPONSE_CODE, &status_code);
     }
 
     if (code != c.CURLE_OK) {
+        @branchHint(.cold);
         writer.data.deinit(alloc);
         const msg: []const u8 = if (writer.too_large)
             "HTTP response exceeded byte limit"
         else if (errbuf[0] != 0)
             std.mem.sliceTo(&errbuf, 0)
         else
-            std.mem.span(c.curl_easy_strerror(code));
+            std.mem.span(api.easy_strerror(code));
         return .{ .err = alloc.dupe(u8, msg) catch &.{} };
     }
 
     const out = writer.data.toOwnedSlice(alloc) catch {
+        @branchHint(.cold);
         writer.data.deinit(alloc);
         return .{ .err = alloc.dupe(u8, "out of memory") catch &.{} };
     };
@@ -313,6 +386,7 @@ pub const StreamPollResult = union(enum) {
 
 pub const HttpStream = struct {
     alloc: std.mem.Allocator,
+    api: *const CurlApi,
     thread: ?std.Thread = null,
     url: [:0]u8,
     headers: ?*c.struct_curl_slist = null,
@@ -341,6 +415,7 @@ pub const HttpStream = struct {
     }
 
     fn markWriteFail(self: *HttpStream) void {
+        @branchHint(.cold);
         _ = pthread_mutex_lock(&self.mu);
         self.write_failed = true;
         _ = pthread_cond_broadcast(&self.cond);
@@ -414,7 +489,8 @@ pub const HttpStream = struct {
     }
 
     fn workerThread(self: *HttpStream) void {
-        const curl = c.curl_easy_init() orelse {
+        const api = self.api;
+        const curl = api.easy_init() orelse {
             _ = pthread_mutex_lock(&self.mu);
             self.curl_code = c.CURLE_OUT_OF_MEMORY;
             self.done = true;
@@ -423,30 +499,30 @@ pub const HttpStream = struct {
             return;
         };
 
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_URL, self.url.ptr);
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_HTTPHEADER, self.headers);
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_POST, @as(c_long, 1));
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_POSTFIELDS, self.body.ptr);
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(self.body.len)));
+        _ = api.easy_setopt(curl, c.CURLOPT_URL, self.url.ptr);
+        _ = api.easy_setopt(curl, c.CURLOPT_HTTPHEADER, self.headers);
+        _ = api.easy_setopt(curl, c.CURLOPT_POST, @as(c_long, 1));
+        _ = api.easy_setopt(curl, c.CURLOPT_POSTFIELDS, self.body.ptr);
+        _ = api.easy_setopt(curl, c.CURLOPT_POSTFIELDSIZE, @as(c_long, @intCast(self.body.len)));
         self.curl_error[0] = 0;
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_ERRORBUFFER, &self.curl_error);
+        _ = api.easy_setopt(curl, c.CURLOPT_ERRORBUFFER, &self.curl_error);
         if (g_share) |sh| {
-            _ = c.curl_easy_setopt(curl, c.CURLOPT_SHARE, sh);
+            _ = api.easy_setopt(curl, c.CURLOPT_SHARE, sh);
         }
-        configureTls(curl);
-        configureResilience(curl);
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_WRITEFUNCTION, @as(*const anyopaque, @ptrCast(&streamWriteCb)));
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_WRITEDATA, @as(*anyopaque, @ptrCast(self)));
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_XFERINFOFUNCTION, @as(*const anyopaque, @ptrCast(&xferinfoCb)));
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_XFERINFODATA, @as(?*anyopaque, @constCast(self.abort_signal)));
+        configureTls(api, curl);
+        configureResilience(api, curl);
+        _ = api.easy_setopt(curl, c.CURLOPT_WRITEFUNCTION, @as(*const anyopaque, @ptrCast(&streamWriteCb)));
+        _ = api.easy_setopt(curl, c.CURLOPT_WRITEDATA, @as(*anyopaque, @ptrCast(self)));
+        _ = api.easy_setopt(curl, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
+        _ = api.easy_setopt(curl, c.CURLOPT_XFERINFOFUNCTION, @as(*const anyopaque, @ptrCast(&xferinfoCb)));
+        _ = api.easy_setopt(curl, c.CURLOPT_XFERINFODATA, @as(?*anyopaque, @constCast(self.abort_signal)));
 
-        const code = c.curl_easy_perform(curl);
+        const code = api.easy_perform(curl);
         var status: c_long = 0;
         if (code == c.CURLE_OK) {
-            _ = c.curl_easy_getinfo(curl, c.CURLINFO_RESPONSE_CODE, &status);
+            _ = api.easy_getinfo(curl, c.CURLINFO_RESPONSE_CODE, &status);
         }
-        c.curl_easy_cleanup(curl);
+        api.easy_cleanup(curl);
 
         _ = pthread_mutex_lock(&self.mu);
         self.curl_code = code;
@@ -463,7 +539,7 @@ pub const HttpStream = struct {
         body: []const u8,
         abort_signal: ?*const AbortSignal,
     ) !*HttpStream {
-        if (!globalInit()) return error.HttpInitFailed;
+        const api = getCurlApi() orelse return error.HttpInitFailed;
 
         const h = try alloc.create(HttpStream);
         errdefer alloc.destroy(h);
@@ -476,14 +552,15 @@ pub const HttpStream = struct {
 
         h.* = .{
             .alloc = alloc,
+            .api = api,
             .url = url_z,
             .body = body_copy,
             .abort_signal = abort_signal,
         };
-        errdefer if (h.headers != null) c.curl_slist_free_all(h.headers);
+        errdefer if (h.headers != null) api.slist_free_all(h.headers);
 
         for (headers) |hdr| {
-            if (!slistAppendSafe(&h.headers, hdr.ptr)) return error.HeaderFailed;
+            if (!slistAppendSafe(api, &h.headers, hdr.ptr)) return error.HeaderFailed;
         }
 
         if (pthread_mutex_init(&h.mu, null) != 0) return error.MutexInitFailed;
@@ -535,7 +612,7 @@ pub const HttpStream = struct {
                 cur = node.next;
             }
             const joined = self.alloc.alloc(u8, total) catch {
-                // OOM fallback: hand off first chunk, re-queue rest.
+                @branchHint(.cold);
                 const data = first.data;
                 const rest = first.next;
                 const rest_bytes = total - data.len;
@@ -577,6 +654,7 @@ pub const HttpStream = struct {
             th.join();
             self.thread = null;
         }
+        const api = self.api;
         const status = self.http_status;
         const code = self.curl_code;
         var err_msg: ?[]u8 = null;
@@ -584,7 +662,7 @@ pub const HttpStream = struct {
             const msg: []const u8 = if (self.curl_error[0] != 0)
                 std.mem.sliceTo(&self.curl_error, 0)
             else
-                std.mem.span(c.curl_easy_strerror(code));
+                std.mem.span(api.easy_strerror(code));
             err_msg = self.alloc.dupe(u8, msg) catch null;
         }
 
@@ -592,7 +670,7 @@ pub const HttpStream = struct {
         freeNodeList(alloc, self.detachLocked());
         _ = pthread_cond_destroy(&self.cond);
         _ = pthread_mutex_destroy(&self.mu);
-        if (self.headers != null) c.curl_slist_free_all(self.headers);
+        if (self.headers != null) api.slist_free_all(self.headers);
         alloc.free(self.url);
         alloc.free(self.body);
         alloc.destroy(self);

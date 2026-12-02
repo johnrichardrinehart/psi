@@ -1,5 +1,3 @@
-const build_options = @import("build_options");
-
 pub const c = @cImport({
     @cInclude("sys/stat.h");
     @cInclude("lua.h");
@@ -7,9 +5,6 @@ pub const c = @cImport({
     @cInclude("lualib.h");
     @cInclude("curl/curl.h");
     @cInclude("ghostty/vt.h");
-    if (build_options.enable_repl_editline) {
-        @cInclude("editline/readline.h");
-    }
 });
 
 pub const State = c.lua_State;
@@ -102,6 +97,10 @@ pub inline fn pcall(L: *State, nargs: c_int, nresults: c_int, msgh: c_int) c_int
 
 pub inline fn loadBuffer(L: *State, buf: []const u8, name: [:0]const u8) c_int {
     return c.luaL_loadbufferx(L, buf.ptr, buf.len, name.ptr, null);
+}
+
+pub inline fn loadBufferMode(L: *State, buf: []const u8, name: [:0]const u8, mode: [:0]const u8) c_int {
+    return c.luaL_loadbufferx(L, buf.ptr, buf.len, name.ptr, mode.ptr);
 }
 
 pub inline fn doFile(L: *State, filename: [*:0]const u8) c_int {

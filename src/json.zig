@@ -54,10 +54,43 @@ fn tableIsArray(L: *lua.State, raw_idx: c_int) bool {
     return true;
 }
 
+/// SIMD 16-byte scanner for JSON string boundaries (quote, backslash, or control < 0x20).
+/// Compiles to 128-bit NEON on aarch64 (Cortex-A53 ASIMD) and SSE2 on x86_64.
+inline fn findNextJsonSpecial(s: []const u8, start: usize) usize {
+    const Vec = @Vector(16, u8);
+    const v_quote: Vec = @splat('"');
+    const v_bs: Vec = @splat('\\');
+    const v_ctrl: Vec = @splat(0x20);
+    var i = start;
+    while (i + 16 <= s.len) {
+        const chunk: Vec = s[i..][0..16].*;
+        const hit_quote = chunk == v_quote;
+        const hit_bs = chunk == v_bs;
+        const hit_ctrl = chunk < v_ctrl;
+        const any_hit = @select(u8, hit_quote, @as(Vec, @splat(1)), @as(Vec, @splat(0))) |
+            @select(u8, hit_bs, @as(Vec, @splat(1)), @as(Vec, @splat(0))) |
+            @select(u8, hit_ctrl, @as(Vec, @splat(1)), @as(Vec, @splat(0)));
+        if (@reduce(.Or, any_hit) != 0) {
+            const mask: u16 = @bitCast(any_hit != @as(Vec, @splat(0)));
+            return i + @ctz(mask);
+        }
+        i += 16;
+    }
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (ch == '"' or ch == '\\' or ch < 0x20) return i;
+    }
+    return s.len;
+}
+
 fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
     try out.append(alloc, '"');
     var start: usize = 0;
-    for (s, 0..) |ch, i| {
+    while (start < s.len) {
+        const i = findNextJsonSpecial(s, start);
+        if (i > start) try out.appendSlice(alloc, s[start..i]);
+        if (i >= s.len) break;
+        const ch = s[i];
         const esc: ?[]const u8 = switch (ch) {
             '"' => "\\\"",
             '\\' => "\\\\",
@@ -66,27 +99,24 @@ fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayList(u8), s: []cons
             '\n' => "\\n",
             '\r' => "\\r",
             '\t' => "\\t",
-            else => if (ch < 0x20) "" else null,
+            else => null,
         };
         if (esc) |e| {
-            if (i > start) try out.appendSlice(alloc, s[start..i]);
-            if (e.len > 0) {
-                try out.appendSlice(alloc, e);
-            } else {
-                var ubuf: [6]u8 = undefined;
-                const hex = "0123456789abcdef";
-                ubuf[0] = '\\';
-                ubuf[1] = 'u';
-                ubuf[2] = '0';
-                ubuf[3] = '0';
-                ubuf[4] = hex[ch >> 4];
-                ubuf[5] = hex[ch & 0x0f];
-                try out.appendSlice(alloc, &ubuf);
-            }
-            start = i + 1;
+            try out.appendSlice(alloc, e);
+        } else {
+            @branchHint(.cold);
+            var ubuf: [6]u8 = undefined;
+            const hex = "0123456789abcdef";
+            ubuf[0] = '\\';
+            ubuf[1] = 'u';
+            ubuf[2] = '0';
+            ubuf[3] = '0';
+            ubuf[4] = hex[ch >> 4];
+            ubuf[5] = hex[ch & 0x0f];
+            try out.appendSlice(alloc, &ubuf);
         }
+        start = i + 1;
     }
-    if (start < s.len) try out.appendSlice(alloc, s[start..]);
     try out.append(alloc, '"');
 }
 
@@ -276,22 +306,28 @@ const Parser = struct {
     }
 
     fn parseStringSlice(self: *Parser) ![]const u8 {
-        if (self.pos >= self.src.len or self.src[self.pos] != '"') return error.InvalidJson;
+        if (self.pos >= self.src.len or self.src[self.pos] != '"') {
+            @branchHint(.cold);
+            return error.InvalidJson;
+        }
         self.pos += 1;
         const start = self.pos;
 
-        // Fast path: scan for '"' with no backslash or control byte
-        var i = start;
-        while (i < self.src.len) : (i += 1) {
-            const ch = self.src[i];
-            if (ch == '"') {
-                self.pos = i + 1;
-                return self.src[start..i];
-            }
-            if (ch == '\\') break;
-            if (ch < 0x20) return error.InvalidJson;
+        // Fast SIMD path: scan 16 bytes at a time for '"', '\\', or control byte < 0x20
+        const i = findNextJsonSpecial(self.src, start);
+        if (i >= self.src.len) {
+            @branchHint(.cold);
+            return error.InvalidJson;
         }
-        if (i >= self.src.len) return error.InvalidJson;
+        const hit = self.src[i];
+        if (hit == '"') {
+            self.pos = i + 1;
+            return self.src[start..i];
+        }
+        if (hit < 0x20) {
+            @branchHint(.cold);
+            return error.InvalidJson;
+        }
 
         // Slow path: unescape into scratch buffer
         self.scratch.clearRetainingCapacity();
@@ -299,13 +335,25 @@ const Parser = struct {
         self.pos = i;
 
         while (self.pos < self.src.len) {
+            const next_spec = findNextJsonSpecial(self.src, self.pos);
+            if (next_spec > self.pos) {
+                try self.scratch.appendSlice(self.alloc, self.src[self.pos..next_spec]);
+                self.pos = next_spec;
+            }
+            if (self.pos >= self.src.len) {
+                @branchHint(.cold);
+                return error.InvalidJson;
+            }
             const ch = self.src[self.pos];
             self.pos += 1;
             if (ch == '"') {
                 return self.scratch.items;
             }
             if (ch == '\\') {
-                if (self.pos >= self.src.len) return error.InvalidJson;
+                if (self.pos >= self.src.len) {
+                    @branchHint(.cold);
+                    return error.InvalidJson;
+                }
                 const esc = self.src[self.pos];
                 self.pos += 1;
                 switch (esc) {
@@ -337,10 +385,9 @@ const Parser = struct {
                     },
                     else => return error.InvalidJson,
                 }
-            } else if (ch < 0x20) {
-                return error.InvalidJson;
             } else {
-                try self.scratch.append(self.alloc, ch);
+                @branchHint(.cold);
+                return error.InvalidJson;
             }
         }
         return error.InvalidJson;

@@ -12,6 +12,7 @@ const http = @import("http.zig");
 const json = @import("json.zig");
 const vt_text = @import("vt_text.zig");
 const tui = @import("tui.zig");
+const line_edit = @import("line_edit.zig");
 
 const alloc = std.heap.c_allocator;
 
@@ -147,6 +148,13 @@ pub const Vm = struct {
                 writeStderrFmt("failed to load Lua bootstrap: {s}\n{s}\n", .{ boot_file, detail });
                 return error.BootFailed;
             }
+        } else if (embedded_data.findLuaBytecode("boot")) |boot_bc| {
+            // Lua 5.5 "B" mode: zero-copy fixed-buffer bytecode pointing directly into .rodata
+            if (lua.loadBufferMode(L, boot_bc, "=boot", "B") != lua.OK or lua.pcall(L, 0, 0, 0) != lua.OK) {
+                const detail = if (lua.toString(L, -1)) |s| std.mem.span(s) else "<unknown>";
+                writeStderrFmt("psi: embedded boot failed: {s}\n", .{detail});
+                return error.BootFailed;
+            }
         } else {
             const boot_src = embedded_data.findLua("boot") orelse {
                 writeStderr("psi: no embedded boot module compiled in\n");
@@ -273,10 +281,12 @@ fn setHost(L: *lua.State, host: ?*HostContext) void {
 }
 
 fn writeStderr(s: []const u8) void {
+    @branchHint(.cold);
     _ = std.c.write(std.posix.STDERR_FILENO, s.ptr, s.len);
 }
 
 fn writeStderrFmt(comptime fmt: []const u8, args: anytype) void {
+    @branchHint(.cold);
     var buf: [2048]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
     writeStderr(s);
@@ -964,6 +974,44 @@ fn lfnReadFileBytes(L_opt: ?*lua.State) callconv(.c) c_int {
     return 1;
 }
 
+/// SIMD 16-byte newline search for fast line scanning in `read_file_slice`.
+inline fn findNewlineSimd(slice: []const u8) ?usize {
+    const Vec = @Vector(16, u8);
+    const v_nl: Vec = @splat('\n');
+    var i: usize = 0;
+    while (i + 16 <= slice.len) {
+        const chunk: Vec = slice[i..][0..16].*;
+        const eq = chunk == v_nl;
+        if (@reduce(.Or, eq)) {
+            const mask: u16 = @bitCast(eq);
+            return i + @ctz(mask);
+        }
+        i += 16;
+    }
+    while (i < slice.len) : (i += 1) {
+        if (slice[i] == '\n') return i;
+    }
+    return null;
+}
+
+/// SIMD 16-byte newline counter for skipping outside the requested slice window.
+inline fn countNewlinesSimd(slice: []const u8) i64 {
+    const Vec = @Vector(16, u8);
+    const v_nl: Vec = @splat('\n');
+    var count: i64 = 0;
+    var i: usize = 0;
+    while (i + 16 <= slice.len) {
+        const chunk: Vec = slice[i..][0..16].*;
+        const mask: u16 = @bitCast(chunk == v_nl);
+        count += @popCount(mask);
+        i += 16;
+    }
+    while (i < slice.len) : (i += 1) {
+        if (slice[i] == '\n') count += 1;
+    }
+    return count;
+}
+
 fn lfnReadFileSlice(L_opt: ?*lua.State) callconv(.c) c_int {
     const L = L_opt.?;
     const path = std.mem.span(c.luaL_checklstring(L, 1, null));
@@ -1003,29 +1051,36 @@ fn lfnReadFileSlice(L_opt: ?*lua.State) callconv(.c) c_int {
         const read_count = fread(&read_buf, 1, read_buf.len, f);
         if (read_count == 0) break;
         saw_any = true;
-        var pos: usize = 0;
-        while (pos < read_count) {
-            const slice = read_buf[pos..read_count];
-            const nl_idx = std.mem.indexOfScalar(u8, slice, '\n');
-            const has_nl = nl_idx != null;
-            const span = if (nl_idx) |idx| idx + 1 else slice.len;
-            if (line >= offset and (line - offset) < limit and !truncated) {
-                var want = span;
-                if (out.items.len >= max_bytes_u) {
-                    truncated = true;
-                    want = 0;
-                } else if (want > max_bytes_u - out.items.len) {
-                    truncated = true;
-                    want = max_bytes_u - out.items.len;
+        // Fast SIMD path: once past the requested window (or truncated), just count newlines.
+        if (truncated or (line >= offset and (line - offset) >= limit)) {
+            const nl_count = countNewlinesSimd(read_buf[0..read_count]);
+            total_lines += nl_count;
+            line += nl_count;
+        } else {
+            var pos: usize = 0;
+            while (pos < read_count) {
+                const slice = read_buf[pos..read_count];
+                const nl_idx = findNewlineSimd(slice);
+                const has_nl = nl_idx != null;
+                const span = if (nl_idx) |idx| idx + 1 else slice.len;
+                if (line >= offset and (line - offset) < limit and !truncated) {
+                    var want = span;
+                    if (out.items.len >= max_bytes_u) {
+                        truncated = true;
+                        want = 0;
+                    } else if (want > max_bytes_u - out.items.len) {
+                        truncated = true;
+                        want = max_bytes_u - out.items.len;
+                    }
+                    if (want > 0) {
+                        out.appendSlice(alloc, slice[0..want]) catch return lua.raiseError(L, "out of memory");
+                    }
                 }
-                if (want > 0) {
-                    out.appendSlice(alloc, slice[0..want]) catch return lua.raiseError(L, "out of memory");
+                pos += span;
+                if (has_nl) {
+                    total_lines += 1;
+                    line += 1;
                 }
-            }
-            pos += span;
-            if (has_nl) {
-                total_lines += 1;
-                line += 1;
             }
         }
         last_was_nl = read_buf[read_count - 1] == '\n';
@@ -2166,38 +2221,21 @@ fn lfnRuntimeInfo(L_opt: ?*lua.State) callconv(.c) c_int {
 
 fn lfnReadline(L_opt: ?*lua.State) callconv(.c) c_int {
     const L = L_opt.?;
-    const prompt: [*:0]const u8 = if (lua.isString(L, 1)) (lua.toString(L, 1) orelse "") else "";
-    if (comptime build_options.enable_repl_editline) {
-        const line = c.readline(prompt) orelse {
-            c.lua_pushnil(L);
-            return 1;
-        };
-        defer free(line);
-        lua.pushSlice(L, std.mem.span(line));
+    const prompt = if (lua.isString(L, 1)) (lua.toLString(L, 1) orelse "") else "";
+    const line = line_edit.readLine(prompt) orelse {
+        c.lua_pushnil(L);
         return 1;
-    } else {
-        const p_slice = std.mem.span(prompt);
-        if (p_slice.len > 0) _ = fwrite(p_slice.ptr, 1, p_slice.len, stdout);
-        _ = fflush(stdout);
-        var buf: [4096]u8 = undefined;
-        if (fgets(&buf, @intCast(buf.len), stdin) == null) {
-            c.lua_pushnil(L);
-            return 1;
-        }
-        var len = std.mem.indexOfScalar(u8, &buf, 0) orelse buf.len;
-        while (len > 0 and (buf[len - 1] == '\n' or buf[len - 1] == '\r')) : (len -= 1) {}
-        lua.pushSlice(L, buf[0..len]);
-        return 1;
-    }
+    };
+    defer alloc.free(line);
+    lua.pushSlice(L, line);
+    return 1;
 }
 
 fn lfnAddHistory(L_opt: ?*lua.State) callconv(.c) c_int {
     const L = L_opt.?;
-    if (comptime build_options.enable_repl_editline) {
-        if (lua.isString(L, 1)) {
-            if (lua.toString(L, 1)) |line| {
-                if (line[0] != 0) _ = c.add_history(line);
-            }
+    if (lua.isString(L, 1)) {
+        if (lua.toLString(L, 1)) |line| {
+            line_edit.addHistory(line);
         }
     }
     return 0;
@@ -2641,8 +2679,17 @@ fn applyPackagePath(L: *lua.State, boot_file: [:0]const u8) void {
 fn embeddedSearcher(L_opt: ?*lua.State) callconv(.c) c_int {
     const L = L_opt.?;
     const name = std.mem.span(c.luaL_checklstring(L, 1, null));
+    if (embedded_data.findLuaBytecode(name)) |bc| {
+        // Lua 5.5 "B" mode loads precompiled bytecode zero-copy from .rodata.
+        if (lua.loadBufferMode(L, bc, name, "B") != lua.OK) {
+            @branchHint(.cold);
+            return c.lua_error(L);
+        }
+        return 1;
+    }
     if (embedded_data.findLua(name)) |content| {
         if (lua.loadBuffer(L, content, name) != lua.OK) {
+            @branchHint(.cold);
             return c.lua_error(L);
         }
         return 1;

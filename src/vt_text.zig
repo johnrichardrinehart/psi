@@ -294,22 +294,55 @@ pub fn nextCluster(text: []const u8, start: usize) struct { next: usize, width: 
     return .{ .next = i, .width = width };
 }
 
+/// SIMD 16-byte search for ESC (0x1b). Compiles to NEON on aarch64 and SSE2 on x86_64.
+inline fn findEscSimd(text: []const u8, start: usize) usize {
+    const Vec = @Vector(16, u8);
+    const v_esc: Vec = @splat(ESC);
+    var i = start;
+    while (i + 16 <= text.len) {
+        const chunk: Vec = text[i..][0..16].*;
+        const eq = chunk == v_esc;
+        if (@reduce(.Or, eq)) {
+            const mask: u16 = @bitCast(eq);
+            return i + @ctz(mask);
+        }
+        i += 16;
+    }
+    while (i < text.len) : (i += 1) {
+        if (text[i] == ESC) return i;
+    }
+    return text.len;
+}
+
+/// Returns true iff all 16 bytes in `chunk` are printable ASCII (0x20..0x7e).
+inline fn isAllPrintableAscii16(chunk: @Vector(16, u8)) bool {
+    const Vec = @Vector(16, u8);
+    const lo = chunk >= @as(Vec, @splat(0x20));
+    const hi = chunk < @as(Vec, @splat(0x7f));
+    return @reduce(.And, lo) and @reduce(.And, hi);
+}
+
 pub fn stripAnsi(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
-    if (std.mem.indexOfScalar(u8, text, ESC) == null) {
+    const first_esc = findEscSimd(text, 0);
+    if (first_esc >= text.len) {
         return alloc.dupe(u8, text);
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.ensureTotalCapacity(alloc, text.len);
-    var i: usize = 0;
+    try out.appendSlice(alloc, text[0..first_esc]);
+    var i: usize = first_esc;
     while (i < text.len) {
         if (text[i] == ESC) {
             if (readEscape(text, i)) |next_i| {
                 i = next_i;
                 continue;
             }
+            try out.append(alloc, ESC);
+            i += 1;
+            continue;
         }
-        const next_esc = std.mem.indexOfScalarPos(u8, text, i, ESC) orelse text.len;
+        const next_esc = findEscSimd(text, i);
         try out.appendSlice(alloc, text[i..next_esc]);
         i = next_esc;
     }
@@ -320,6 +353,16 @@ pub fn visibleWidth(text: []const u8) i32 {
     var i: usize = 0;
     var width: i32 = 0;
     while (i < text.len) {
+        if (i + 16 <= text.len) {
+            const chunk: @Vector(16, u8) = text[i..][0..16].*;
+            if (isAllPrintableAscii16(chunk)) {
+                // Keep last byte for nextCluster if a UTF-8 combining sequence may follow.
+                const step: usize = if (i + 16 >= text.len or text[i + 16] < 0x80) 16 else 15;
+                width += @intCast(step);
+                i += step;
+                continue;
+            }
+        }
         const b = text[i];
         if (b >= 0x20 and b < 0x7f) {
             if (i + 1 >= text.len or text[i + 1] < 0x80) {
@@ -347,7 +390,25 @@ pub fn byteIndexForWidth(text: []const u8, max_width: i32, start_pos: usize, end
     if (max_width <= 0) return i;
     var seen: i32 = 0;
     while (i < end) {
-        if (text[i] == ESC) {
+        if (i + 16 <= end and max_width - seen >= 16) {
+            const chunk: @Vector(16, u8) = text[i..][0..16].*;
+            if (isAllPrintableAscii16(chunk)) {
+                const step: usize = if (i + 16 >= end or text[i + 16] < 0x80) 16 else 15;
+                seen += @intCast(step);
+                i += step;
+                continue;
+            }
+        }
+        const b = text[i];
+        if (b >= 0x20 and b < 0x7f) {
+            if (i + 1 >= end or text[i + 1] < 0x80) {
+                if (seen + 1 > max_width) return i;
+                seen += 1;
+                i += 1;
+                continue;
+            }
+        }
+        if (b == ESC) {
             if (readEscape(text[0..end], i)) |next_i| {
                 i = next_i;
                 continue;

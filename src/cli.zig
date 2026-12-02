@@ -349,6 +349,7 @@ pub fn parse(argv: []const [:0]const u8) !CliOptions {
 }
 
 pub fn printUsage(program_name: []const u8) void {
+    @branchHint(.cold);
     var buf: [512]u8 = undefined;
     const hdr = std.fmt.bufPrint(
         &buf,

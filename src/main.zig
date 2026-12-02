@@ -161,5 +161,6 @@ test {
     _ = @import("json.zig");
     _ = @import("vt_text.zig");
     _ = @import("tui.zig");
+    _ = @import("line_edit.zig");
     _ = @import("vm.zig");
 }
