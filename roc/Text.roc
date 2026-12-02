@@ -322,18 +322,57 @@ next_cluster = |bytes, len, start|
 
     loop init.i init.width cluster_is_indic Bool.false Bool.false
 
+find_special : List U8, U64, U64 -> U64
+find_special = |bytes, len, i|
+    if i >= len then
+        len
+    else
+        b = byte_at bytes i
+        if b >= 0x20 and b <= 0x7e then
+            find_special bytes len (i + 1)
+        else
+            i
+
+find_ascii_word_end : List U8, U64, U64 -> U64
+find_ascii_word_end = |bytes, len, i|
+    if i >= len then
+        len
+    else
+        b = byte_at bytes i
+        if b > 0x20 and b <= 0x7e then
+            find_ascii_word_end bytes len (i + 1)
+        else
+            i
+
+find_esc : List U8, U64, U64 -> U64
+find_esc = |bytes, len, i|
+    if i >= len then
+        len
+    else if byte_at bytes i == esc_byte then
+        i
+    else
+        find_esc bytes len (i + 1)
+
 strip_ansi : Str -> Str
 strip_ansi = |text|
     bytes = Str.to_utf8 text
     len = List.len bytes
-    loop = |i, acc|
-        if i >= len then
-            Str.from_utf8_lossy acc
-        else
-            when read_escape bytes len i is
-                Ok next_i -> loop next_i acc
-                Err _ -> loop (i + 1) (List.append acc (byte_at bytes i))
-    loop 0 (List.with_capacity len)
+    first_esc = find_esc bytes len 0
+    if first_esc == len then
+        text
+    else
+        init = List.sublist bytes { start: 0, len: first_esc }
+        loop = |i, acc|
+            if i >= len then
+                Str.from_utf8_lossy acc
+            else
+                when read_escape bytes len i is
+                    Ok next_i -> loop next_i acc
+                    Err _ ->
+                        next_esc = find_esc bytes len i
+                        span = List.sublist bytes { start: i, len: next_esc - i }
+                        loop next_esc (List.concat acc span)
+        loop first_esc init
 
 visible_width : Str -> I64
 visible_width = |text|
@@ -343,11 +382,16 @@ visible_width = |text|
         if i >= len then
             width
         else
-            when read_escape bytes len i is
-                Ok next_i -> loop next_i width
-                Err _ ->
-                    c = next_cluster bytes len i
-                    loop c.next_i (width + c.width)
+            b = byte_at bytes i
+            if b >= 0x20 and b <= 0x7e then
+                next_special = find_special bytes len (i + 1)
+                loop next_special (width + Num.to_i64 (next_special - i))
+            else
+                when read_escape bytes len i is
+                    Ok next_i -> loop next_i width
+                    Err _ ->
+                        c = next_cluster bytes len i
+                        loop c.next_i (width + c.width)
     loop 0 0
 
 byte_index_for_width : Str, I64, I64, I64 -> I64
@@ -374,14 +418,24 @@ byte_index_for_width = |text, width_arg, start_arg, finish_arg|
             if i >= end_len then
                 Num.to_i64 end_len
             else
-                when read_escape bytes end_len i is
-                    Ok next_i -> loop next_i seen
-                    Err _ ->
-                        c = next_cluster bytes end_len i
-                        if seen + c.width > width then
-                            Num.to_i64 i
-                        else
-                            loop c.next_i (seen + c.width)
+                b = byte_at bytes i
+                if b >= 0x20 and b <= 0x7e then
+                    next_special = find_special bytes end_len (i + 1)
+                    avail = Num.to_i64 (next_special - i)
+                    rem = width - seen
+                    if avail > rem then
+                        Num.to_i64 i + rem
+                    else
+                        loop next_special (seen + avail)
+                else
+                    when read_escape bytes end_len i is
+                        Ok next_i -> loop next_i seen
+                        Err _ ->
+                            c = next_cluster bytes end_len i
+                            if seen + c.width > width then
+                                Num.to_i64 i
+                            else
+                                loop c.next_i (seen + c.width)
         loop start_u 0
 
 pad_line : Str, I64 -> Str
@@ -757,6 +811,15 @@ wrap_normal = |st0, bytes|
                                         pending_space: Bool.true,
                                         pending_space_width: flushed.pending_space_width + add_w,
                                     }
+                            else if b > 0x20 and b <= 0x7e then
+                                word_end = find_ascii_word_end bytes len (i + 1)
+                                span = List.sublist bytes { start: i, len: word_end - i }
+                                loop
+                                    word_end
+                                    { st &
+                                        word: List.concat st.word span,
+                                        word_width: st.word_width + Num.to_i64 (word_end - i),
+                                    }
                             else
                                 c = next_cluster bytes len i
                                 piece = List.sublist bytes { start: i, len: c.next_i - i }
@@ -772,18 +835,22 @@ wrap_ansi : Str, I64, Bool -> List Str
 wrap_ansi = |text, width_arg, preserve_whitespace|
     width = if width_arg < 1 then 1 else width_arg
     bytes = Str.to_utf8 text
-    st0 = init_wrap width
-    st1 =
-        if preserve_whitespace then
-            wrap_preserve st0 bytes
-        else
-            wrap_normal st0 bytes
-    st2 =
-        if List.len st1.line > 0 or List.len st1.lines == 0 then
-            push_line st1 Bool.true
-        else
-            st1
-    st2.lines
+    len = List.len bytes
+    if Num.to_i64 len <= width and find_special bytes len 0 == len then
+        [text]
+    else
+        st0 = init_wrap width
+        st1 =
+            if preserve_whitespace then
+                wrap_preserve st0 bytes
+            else
+                wrap_normal st0 bytes
+        st2 =
+            if List.len st1.line > 0 or List.len st1.lines == 0 then
+                push_line st1 Bool.true
+            else
+                st1
+        st2.lines
 
 expect cell_width 0x41 == 1
 expect cell_width 0x4e2d == 2

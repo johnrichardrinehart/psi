@@ -118,58 +118,82 @@ parse_hex4 = |bytes, i|
         d3 = hex_val? (Result.with_default (List.get bytes (i + 3)) 0)
         Ok (d0 * 4096 + d1 * 256 + d2 * 16 + d3)
 
+find_json_str_end : List U8, U64, U64 -> Result U64 [NeedsSlow, Invalid]
+find_json_str_end = |bytes, n, i|
+    if i >= n then
+        Err Invalid
+    else
+        b = Result.with_default (List.get bytes i) 0
+        if b == '"' then
+            Ok i
+        else if b == '\\' then
+            Err NeedsSlow
+        else if b < 0x20 then
+            Err Invalid
+        else
+            find_json_str_end bytes n (i + 1)
+
 parse_json_string : List U8, U64 -> Result { str : Str, next : U64 } [Invalid]
 parse_json_string = |bytes, start|
     n = List.len bytes
     if start >= n or Result.with_default (List.get bytes start) 0 != '"' then
         Err Invalid
     else
-        step = |i, acc|
-            if i >= n then
-                Err Invalid
-            else
-                b = Result.with_default (List.get bytes i) 0
-                if b == '"' then
-                    Ok { str: Str.from_utf8_lossy acc, next: i + 1 }
-                else if b < 0x20 then
-                    Err Invalid
-                else if b == '\\' then
-                    if i + 1 >= n then
+        when find_json_str_end bytes n (start + 1) is
+            Ok end_idx ->
+                str =
+                    List.sublist bytes { start: start + 1, len: end_idx - (start + 1) }
+                    |> Str.from_utf8_lossy
+                Ok { str, next: end_idx + 1 }
+
+            Err Invalid -> Err Invalid
+            Err NeedsSlow ->
+                step = |i, acc|
+                    if i >= n then
                         Err Invalid
                     else
-                        esc = Result.with_default (List.get bytes (i + 1)) 0
-                        when esc is
-                            '"' -> step (i + 2) (List.append acc '"')
-                            '\\' -> step (i + 2) (List.append acc '\\')
-                            '/' -> step (i + 2) (List.append acc '/')
-                            'b' -> step (i + 2) (List.append acc 0x08)
-                            'f' -> step (i + 2) (List.append acc 0x0c)
-                            'n' -> step (i + 2) (List.append acc '\n')
-                            'r' -> step (i + 2) (List.append acc '\r')
-                            't' -> step (i + 2) (List.append acc '\t')
-                            'u' ->
-                                when parse_hex4 bytes (i + 2) is
-                                    Err _ -> Err Invalid
-                                    Ok cp ->
-                                        if cp >= 0xd800 and cp <= 0xdbff and i + 12 <= n then
-                                            b_sl = Result.with_default (List.get bytes (i + 6)) 0
-                                            b_u = Result.with_default (List.get bytes (i + 7)) 0
-                                            if b_sl == '\\' and b_u == 'u' then
-                                                when parse_hex4 bytes (i + 8) is
-                                                    Ok low if low >= 0xdc00 and low <= 0xdfff ->
-                                                        full = 0x10000 + (cp - 0xd800) * 0x400 + (low - 0xdc00)
-                                                        step (i + 12) (append_utf8 acc full)
+                        b = Result.with_default (List.get bytes i) 0
+                        if b == '"' then
+                            Ok { str: Str.from_utf8_lossy acc, next: i + 1 }
+                        else if b < 0x20 then
+                            Err Invalid
+                        else if b == '\\' then
+                            if i + 1 >= n then
+                                Err Invalid
+                            else
+                                esc = Result.with_default (List.get bytes (i + 1)) 0
+                                when esc is
+                                    '"' -> step (i + 2) (List.append acc '"')
+                                    '\\' -> step (i + 2) (List.append acc '\\')
+                                    '/' -> step (i + 2) (List.append acc '/')
+                                    'b' -> step (i + 2) (List.append acc 0x08)
+                                    'f' -> step (i + 2) (List.append acc 0x0c)
+                                    'n' -> step (i + 2) (List.append acc '\n')
+                                    'r' -> step (i + 2) (List.append acc '\r')
+                                    't' -> step (i + 2) (List.append acc '\t')
+                                    'u' ->
+                                        when parse_hex4 bytes (i + 2) is
+                                            Err _ -> Err Invalid
+                                            Ok cp ->
+                                                if cp >= 0xd800 and cp <= 0xdbff and i + 12 <= n then
+                                                    b_sl = Result.with_default (List.get bytes (i + 6)) 0
+                                                    b_u = Result.with_default (List.get bytes (i + 7)) 0
+                                                    if b_sl == '\\' and b_u == 'u' then
+                                                        when parse_hex4 bytes (i + 8) is
+                                                            Ok low if low >= 0xdc00 and low <= 0xdfff ->
+                                                                full = 0x10000 + (cp - 0xd800) * 0x400 + (low - 0xdc00)
+                                                                step (i + 12) (append_utf8 acc full)
 
-                                                    _ -> step (i + 6) (append_utf8 acc cp)
-                                            else
-                                                step (i + 6) (append_utf8 acc cp)
-                                        else
-                                            step (i + 6) (append_utf8 acc cp)
+                                                            _ -> step (i + 6) (append_utf8 acc cp)
+                                                    else
+                                                        step (i + 6) (append_utf8 acc cp)
+                                                else
+                                                    step (i + 6) (append_utf8 acc cp)
 
-                            _ -> Err Invalid
-                else
-                    step (i + 1) (List.append acc b)
-        step (start + 1) []
+                                    _ -> Err Invalid
+                        else
+                            step (i + 1) (List.append acc b)
+                step (start + 1) []
 
 skip_json_value : List U8, U64 -> Result U64 [Invalid]
 skip_json_value = |bytes, start|
