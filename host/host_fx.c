@@ -327,11 +327,14 @@ static int decode_cli_options(const char *data, size_t len, struct decoded_opts 
 
 /* ---- Roc hosted effects (roc/platform/Host.roc) ---- */
 
-void roc_fx_get_env(RocStr *out, const RocStr *name) {
+/* Return RocStr by value so the C compiler uses the platform ABI's indirect
+ * return register (rdi on x86_64 SysV, x8 on aarch64 AAPCS64), matching
+ * LLVM's `ptr sret(%str.RocStr)` declaration emitted by Roc. */
+RocStr roc_fx_get_env(const RocStr *name) {
     char *key = roc_str_to_cstr(name);
     const char *val = key != NULL ? getenv(key) : NULL;
     free(key);
-    *out = roc_str_from_cstr(val != NULL ? val : "");
+    return roc_str_from_cstr(val != NULL ? val : "");
 }
 
 void roc_fx_write_stdout(const RocStr *text) {
@@ -362,8 +365,8 @@ bool roc_fx_tui_compiled_in(void) {
     return PSI_ENABLE_TUI != 0;
 }
 
-void roc_fx_default_boot_file(RocStr *out) {
-    *out = roc_str_from_cstr(PSI_LUA_BOOT_FILE);
+RocStr roc_fx_default_boot_file(void) {
+    return roc_str_from_cstr(PSI_LUA_BOOT_FILE);
 }
 
 int32_t roc_fx_run_mode(const RocStr *encoded) {
