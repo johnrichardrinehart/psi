@@ -50,6 +50,11 @@
 #include "psi/vm.h"
 #include "roc_abi.h"
 #include "ghostty_vt.h"
+#include "simd.h"
+#include "text_fast.h"
+#include <math.h>
+
+extern const struct psi_embedded_data psi_embedded_lua_bc_table[];
 
 #ifndef PSI_ENABLE_TUI
 #define PSI_ENABLE_TUI 0
@@ -1120,21 +1125,13 @@ static int lfn_cell_width(lua_State *L) {
 static int lfn_tui_text_strip_ansi(lua_State *L) {
     size_t len = 0;
     const char *text = luaL_optlstring(L, 1, "", &len);
-    RocStr in = roc_str_from_bytes(text, len);
-    RocStr out;
-    roc__text_strip_ansi_for_host_1_exposed_generic(&out, &in);
-    lua_pushlstring(L, roc_str_bytes(&out), roc_str_len(&out));
-    roc_str_dec(&out);
-    return 1;
+    return psi_fast_strip_ansi(L, text, len);
 }
 
 static int lfn_tui_text_visible_width(lua_State *L) {
     size_t len = 0;
     const char *text = luaL_optlstring(L, 1, "", &len);
-    RocStr in = roc_str_from_bytes(text, len);
-    int64_t width = 0;
-    roc__text_visible_width_for_host_1_exposed_generic(&width, &in);
-    lua_pushinteger(L, (lua_Integer)width);
+    lua_pushinteger(L, (lua_Integer)psi_fast_visible_width(text, len));
     return 1;
 }
 
@@ -1144,11 +1141,10 @@ static int lfn_tui_text_byte_index_for_width(lua_State *L) {
     lua_Integer width_arg = luaL_optinteger(L, 2, 0);
     lua_Integer start = luaL_optinteger(L, 3, 0);
     lua_Integer finish = luaL_optinteger(L, 4, (lua_Integer)len);
-    RocStr in = roc_str_from_bytes(text, len);
-    int64_t idx = 0;
-    roc__text_byte_index_for_width_for_host_1_exposed_generic(
-        &idx, &in, (int64_t)width_arg, (int64_t)start, (int64_t)finish);
-    lua_pushinteger(L, (lua_Integer)idx);
+    size_t fin = (finish < 0 || (size_t)finish > len) ? len : (size_t)finish;
+    size_t st = start < 0 ? 0u : (size_t)start;
+    int width = width_arg < 0 ? 0 : (int)width_arg;
+    lua_pushinteger(L, (lua_Integer)psi_fast_byte_index_for_width(text, len, width, st, fin));
     return 1;
 }
 
@@ -1156,36 +1152,20 @@ static int lfn_tui_text_pad_line(lua_State *L) {
     size_t len = 0;
     const char *text = luaL_optlstring(L, 1, "", &len);
     lua_Integer width_arg = luaL_optinteger(L, 2, 1);
-    RocStr in = roc_str_from_bytes(text, len);
-    RocStr out;
-    roc__text_pad_line_for_host_1_exposed_generic(&out, &in, (int64_t)width_arg);
-    lua_pushlstring(L, roc_str_bytes(&out), roc_str_len(&out));
-    roc_str_dec(&out);
-    return 1;
+    return psi_fast_pad_line(L, text, len, (int)width_arg);
 }
 
 static int lfn_tui_text_wrap_ansi(lua_State *L) {
     size_t len = 0;
     const char *text = luaL_optlstring(L, 1, "", &len);
     lua_Integer width_arg = luaL_optinteger(L, 2, 1);
-    bool preserve_whitespace = false;
+    int preserve_whitespace = 0;
     if (lua_istable(L, 3)) {
         lua_getfield(L, 3, "preserve_whitespace");
-        preserve_whitespace = lua_toboolean(L, -1) != 0;
+        preserve_whitespace = lua_toboolean(L, -1);
         lua_pop(L, 1);
     }
-    RocStr in = roc_str_from_bytes(text, len);
-    RocList lines;
-    roc__text_wrap_ansi_for_host_1_exposed_generic(
-        &lines, &in, (int64_t)width_arg, preserve_whitespace);
-    lua_createtable(L, (int)lines.len, 0);
-    const RocStr *elems = (const RocStr *)lines.elements;
-    for (size_t i = 0; i < lines.len; i++) {
-        lua_pushlstring(L, roc_str_bytes(&elems[i]), roc_str_len(&elems[i]));
-        lua_rawseti(L, -2, (lua_Integer)(i + 1));
-    }
-    roc_list_str_dec(&lines);
-    return 1;
+    return psi_fast_wrap_ansi(L, text, len, (int)width_arg, preserve_whitespace);
 }
 
 static int lfn_session_message_count(lua_State *L) {
@@ -1506,13 +1486,10 @@ static int lfn_read_file_slice(lua_State *L) {
          * end and the whole span is copied at once when the current
          * line falls inside the requested window. */
         while (pos < read_count) {
-            const unsigned char *nl;
-            size_t span;
-            int has_nl;
-
-            nl = (const unsigned char *)memchr(read_buffer + pos, '\n', read_count - pos);
-            has_nl = nl != NULL;
-            span = has_nl ? (size_t)(nl - (read_buffer + pos)) + 1u : read_count - pos;
+            size_t rem = read_count - pos;
+            size_t off = psi_simd_find_lf((const char *)(read_buffer + pos), rem);
+            int has_nl = off < rem;
+            size_t span = has_nl ? off + 1u : rem;
             /* line - offset instead of offset + limit: offset/limit are
              * caller-controlled longs and their sum can overflow. The
              * left clause guarantees line >= offset before subtracting. */
@@ -2617,25 +2594,258 @@ static int lfn_session_append(lua_State *L) {
     return 1;
 }
 
-static int lfn_json_encode(lua_State *L) {
-    cJSON *value;
-    char *encoded;
+struct psi_json_buf {
+    char *data;
+    size_t len;
+    size_t cap;
+    char inline_buf[1024];
+};
 
-    if (lua_gettop(L) < 1 || lua_isnil(L, 1)) {
-        lua_pushstring(L, "null");
+static void psi_jb_init(struct psi_json_buf *jb) {
+    jb->data = jb->inline_buf;
+    jb->len = 0u;
+    jb->cap = sizeof(jb->inline_buf);
+}
+
+static void psi_jb_free(struct psi_json_buf *jb) {
+    if (jb->data != jb->inline_buf) {
+        free(jb->data);
+    }
+    jb->data = NULL;
+    jb->len = 0u;
+    jb->cap = 0u;
+}
+
+static int psi_jb_reserve(struct psi_json_buf *jb, size_t extra) {
+    if (extra <= jb->cap - jb->len) {
         return 1;
     }
-    value = psi_vm_lua_value_to_json(L, 1, PSI_VM_JSON_DEPTH_MAX);
-    if (value == NULL) {
+    if (extra > SIZE_MAX - jb->len) {
+        return 0;
+    }
+    size_t need = jb->len + extra;
+    size_t next_cap = jb->cap;
+    while (next_cap < need) {
+        if (next_cap > SIZE_MAX / 2u) {
+            next_cap = need;
+            break;
+        }
+        next_cap *= 2u;
+    }
+    char *next;
+    if (jb->data == jb->inline_buf) {
+        next = (char *)malloc(next_cap);
+        if (next == NULL) {
+            return 0;
+        }
+        if (jb->len > 0u) {
+            memcpy(next, jb->inline_buf, jb->len);
+        }
+    } else {
+        next = (char *)realloc(jb->data, next_cap);
+        if (next == NULL) {
+            return 0;
+        }
+    }
+    jb->data = next;
+    jb->cap = next_cap;
+    return 1;
+}
+
+static int psi_jb_putc(struct psi_json_buf *jb, char c) {
+    if (!psi_jb_reserve(jb, 1u)) {
+        return 0;
+    }
+    jb->data[jb->len++] = c;
+    return 1;
+}
+
+static int psi_jb_append(struct psi_json_buf *jb, const char *s, size_t n) {
+    if (n == 0u) {
+        return 1;
+    }
+    if (!psi_jb_reserve(jb, n)) {
+        return 0;
+    }
+    memcpy(jb->data + jb->len, s, n);
+    jb->len += n;
+    return 1;
+}
+
+static int psi_vm_json_write_string(struct psi_json_buf *jb, const char *s, size_t len) {
+    if (!psi_jb_putc(jb, '"')) {
+        return 0;
+    }
+    size_t i = 0u;
+    while (i < len) {
+        size_t clean = psi_simd_json_find_escape(s + i, len - i);
+        if (clean > 0u) {
+            if (!psi_jb_append(jb, s + i, clean)) {
+                return 0;
+            }
+            i += clean;
+        }
+        if (i >= len) {
+            break;
+        }
+        unsigned char c = (unsigned char)s[i++];
+        int ok = 1;
+        switch (c) {
+        case '"':
+            ok = psi_jb_append(jb, "\\\"", 2u);
+            break;
+        case '\\':
+            ok = psi_jb_append(jb, "\\\\", 2u);
+            break;
+        case '\b':
+            ok = psi_jb_append(jb, "\\b", 2u);
+            break;
+        case '\f':
+            ok = psi_jb_append(jb, "\\f", 2u);
+            break;
+        case '\n':
+            ok = psi_jb_append(jb, "\\n", 2u);
+            break;
+        case '\r':
+            ok = psi_jb_append(jb, "\\r", 2u);
+            break;
+        case '\t':
+            ok = psi_jb_append(jb, "\\t", 2u);
+            break;
+        default: {
+            char esc[7];
+            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)c);
+            ok = psi_jb_append(jb, esc, 6u);
+            break;
+        }
+        }
+        if (!ok) {
+            return 0;
+        }
+    }
+    return psi_jb_putc(jb, '"');
+}
+
+static int psi_vm_json_write_value(lua_State *L, struct psi_json_buf *jb, int idx, int depth) {
+    if (depth <= 0) {
+        return 0;
+    }
+    idx = lua_absindex(L, idx);
+    int t = lua_type(L, idx);
+    if (t == LUA_TSTRING) {
+        size_t len = 0u;
+        const char *s = lua_tolstring(L, idx, &len);
+        /* Match cJSON_CreateString's NUL-terminated behavior if embedded NUL exists. */
+        size_t slen = strlen(s);
+        return psi_vm_json_write_string(jb, s, slen < len ? slen : len);
+    }
+    if (t == LUA_TBOOLEAN) {
+        return lua_toboolean(L, idx) ? psi_jb_append(jb, "true", 4u) :
+                                       psi_jb_append(jb, "false", 5u);
+    }
+    if (t == LUA_TNUMBER) {
+        if (lua_isinteger(L, idx)) {
+            char num[32];
+            int n = snprintf(num, sizeof(num), "%lld", (long long)lua_tointeger(L, idx));
+            return n > 0 ? psi_jb_append(jb, num, (size_t)n) : 1;
+        }
+        double d = lua_tonumber(L, idx);
+        if (!isfinite(d)) {
+            return psi_jb_append(jb, "null", 4u);
+        }
+        char num[64];
+        int n = snprintf(num, sizeof(num), "%.17g", d);
+        return n > 0 ? psi_jb_append(jb, num, (size_t)n) : 1;
+    }
+    if (t == LUA_TNIL || t == LUA_TLIGHTUSERDATA) {
+        return psi_jb_append(jb, "null", 4u);
+    }
+    if (t == LUA_TTABLE) {
+        if (!lua_checkstack(L, 10)) {
+            return 0;
+        }
+        if (psi_vm_table_is_array(L, idx)) {
+            if (!psi_jb_putc(jb, '[')) {
+                return 0;
+            }
+            lua_Integer n = (lua_Integer)lua_rawlen(L, idx);
+            for (lua_Integer i = 1; i <= n; i++) {
+                if (i > 1 && !psi_jb_putc(jb, ',')) {
+                    return 0;
+                }
+                lua_rawgeti(L, idx, i);
+                int ok = psi_vm_json_write_value(L, jb, -1, depth - 1);
+                lua_pop(L, 1);
+                if (!ok) {
+                    return 0;
+                }
+            }
+            return psi_jb_putc(jb, ']');
+        }
+        /* Check for __jsonorder metatable; fall back to cJSON for ordered objects so
+         * duplicate-key deduplication stays exact, while ordinary tables stream directly. */
+        int has_order = 0;
+        if (lua_getmetatable(L, idx)) {
+            lua_getfield(L, -1, "__jsonorder");
+            has_order = lua_istable(L, -1);
+            lua_pop(L, 2);
+        }
+        if (has_order) {
+            cJSON *obj = psi_vm_lua_value_to_json(L, idx, depth);
+            if (obj == NULL) {
+                return 0;
+            }
+            char *encoded = cJSON_PrintUnformatted(obj);
+            cJSON_Delete(obj);
+            if (encoded == NULL) {
+                return 0;
+            }
+            int ok = psi_jb_append(jb, encoded, strlen(encoded));
+            free(encoded);
+            return ok;
+        }
+        if (!psi_jb_putc(jb, '{')) {
+            return 0;
+        }
+        int first = 1;
+        lua_pushnil(L);
+        while (lua_next(L, idx) != 0) {
+            if (lua_type(L, -2) == LUA_TSTRING) {
+                size_t klen = 0u;
+                const char *key = lua_tolstring(L, -2, &klen);
+                if (key && strcmp(key, "__kind") != 0 && strcmp(key, "__jsontype") != 0) {
+                    if (!first && !psi_jb_putc(jb, ',')) {
+                        lua_pop(L, 2);
+                        return 0;
+                    }
+                    first = 0;
+                    if (!psi_vm_json_write_string(jb, key, klen) || !psi_jb_putc(jb, ':') ||
+                        !psi_vm_json_write_value(L, jb, -1, depth - 1)) {
+                        lua_pop(L, 2);
+                        return 0;
+                    }
+                }
+            }
+            lua_pop(L, 1);
+        }
+        return psi_jb_putc(jb, '}');
+    }
+    return psi_jb_append(jb, "null", 4u);
+}
+
+static int lfn_json_encode(lua_State *L) {
+    if (lua_gettop(L) < 1 || lua_isnil(L, 1)) {
+        lua_pushliteral(L, "null");
+        return 1;
+    }
+    struct psi_json_buf jb;
+    psi_jb_init(&jb);
+    if (!psi_vm_json_write_value(L, &jb, 1, PSI_VM_JSON_DEPTH_MAX)) {
+        psi_jb_free(&jb);
         return luaL_error(L, "failed to encode value as JSON (cyclic or too deeply nested)");
     }
-    encoded = cJSON_PrintUnformatted(value);
-    cJSON_Delete(value);
-    if (encoded == NULL) {
-        return luaL_error(L, "failed to serialize JSON");
-    }
-    lua_pushstring(L, encoded);
-    free(encoded);
+    lua_pushlstring(L, jb.data, jb.len);
+    psi_jb_free(&jb);
     return 1;
 }
 
@@ -4228,15 +4438,29 @@ static int psi_vm_apply_package_path(lua_State *L, const char *boot_file) {
     return PSI_STATUS_OK;
 }
 
-/* Lua-callable searcher: resolves require("psi.X") against the
- * embedded table in psi_embedded_lua_table. Registered as the second
- * entry in package.searchers (after the preload lookup) so user
- * extensions on disk can still shadow the built-ins if the user sets
- * an explicit package.path via --boot. Entries are DEFLATE-compressed;
- * we inflate into a scratch buffer, hand it to luaL_loadbuffer (which
- * copies what it needs), then free. */
+static const struct psi_embedded_data *psi_vm_embedded_bc_find(const char *name) {
+    const struct psi_embedded_data *e;
+    for (e = psi_embedded_lua_bc_table; e->name != NULL; e++) {
+        if (strcmp(e->name, name) == 0) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* Lua-callable searcher: resolves require("psi.X") against uncompressed
+ * precompiled Lua 5.5 bytecode in psi_embedded_lua_bc_table (zero zlib
+ * inflate and zero Lua parsing at startup). Falls back to compressed
+ * source in psi_embedded_lua_table if a module is not precompiled. */
 static int psi_vm_embedded_searcher(lua_State *L) {
     const char *name = luaL_checkstring(L, 1);
+    const struct psi_embedded_data *bc = psi_vm_embedded_bc_find(name);
+    if (bc != NULL) {
+        if (luaL_loadbufferx(L, (const char *)bc->src, bc->raw_len, bc->name, "b") != LUA_OK) {
+            return lua_error(L);
+        }
+        return 1;
+    }
     const struct psi_embedded_data *e;
     for (e = psi_embedded_lua_table; e->name != NULL; e++) {
         if (strcmp(e->name, name) == 0) {
@@ -4347,34 +4571,47 @@ int psi_vm_init(struct psi_vm *vm, const char *boot_file, FILE *input, FILE *out
             return PSI_STATUS_ERROR;
         }
     } else {
-        const struct psi_embedded_data *boot = psi_vm_embedded_find("boot");
-        unsigned char *buf;
-        int load_rc;
-        if (boot == NULL) {
-            fprintf(stderr, "psi: no embedded boot module compiled in\n");
-            lua_close(vm->L);
-            vm->L = NULL;
-            return PSI_STATUS_ERROR;
-        }
-        buf = (unsigned char *)malloc(boot->raw_len);
-        if (buf == NULL) {
-            lua_close(vm->L);
-            vm->L = NULL;
-            return PSI_STATUS_ERROR;
-        }
-        if (psi_vm_embedded_inflate(boot, buf, boot->raw_len) != PSI_STATUS_OK) {
+        const struct psi_embedded_data *boot_bc = psi_vm_embedded_bc_find("boot");
+        if (boot_bc != NULL) {
+            int load_rc =
+                luaL_loadbufferx(vm->L, (const char *)boot_bc->src, boot_bc->raw_len, "=boot", "b");
+            if (load_rc != LUA_OK || lua_pcall(vm->L, 0, 0, 0) != LUA_OK) {
+                fprintf(
+                    stderr, "psi: embedded bytecode boot failed: %s\n", lua_tostring(vm->L, -1));
+                lua_close(vm->L);
+                vm->L = NULL;
+                return PSI_STATUS_ERROR;
+            }
+        } else {
+            const struct psi_embedded_data *boot = psi_vm_embedded_find("boot");
+            unsigned char *buf;
+            int load_rc;
+            if (boot == NULL) {
+                fprintf(stderr, "psi: no embedded boot module compiled in\n");
+                lua_close(vm->L);
+                vm->L = NULL;
+                return PSI_STATUS_ERROR;
+            }
+            buf = (unsigned char *)malloc(boot->raw_len);
+            if (buf == NULL) {
+                lua_close(vm->L);
+                vm->L = NULL;
+                return PSI_STATUS_ERROR;
+            }
+            if (psi_vm_embedded_inflate(boot, buf, boot->raw_len) != PSI_STATUS_OK) {
+                free(buf);
+                lua_close(vm->L);
+                vm->L = NULL;
+                return PSI_STATUS_ERROR;
+            }
+            load_rc = luaL_loadbuffer(vm->L, (const char *)buf, boot->raw_len, "=boot");
             free(buf);
-            lua_close(vm->L);
-            vm->L = NULL;
-            return PSI_STATUS_ERROR;
-        }
-        load_rc = luaL_loadbuffer(vm->L, (const char *)buf, boot->raw_len, "=boot");
-        free(buf);
-        if (load_rc != LUA_OK || lua_pcall(vm->L, 0, 0, 0) != LUA_OK) {
-            fprintf(stderr, "psi: embedded boot failed: %s\n", lua_tostring(vm->L, -1));
-            lua_close(vm->L);
-            vm->L = NULL;
-            return PSI_STATUS_ERROR;
+            if (load_rc != LUA_OK || lua_pcall(vm->L, 0, 0, 0) != LUA_OK) {
+                fprintf(stderr, "psi: embedded boot failed: %s\n", lua_tostring(vm->L, -1));
+                lua_close(vm->L);
+                vm->L = NULL;
+                return PSI_STATUS_ERROR;
+            }
         }
     }
     return PSI_STATUS_OK;
