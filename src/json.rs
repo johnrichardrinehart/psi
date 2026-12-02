@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 use crate::lua_ffi::*;
+use crate::simd::{scan_json_string_fast, scan_json_unescaped};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::{CString, c_int, c_void};
@@ -61,18 +62,17 @@ unsafe fn table_is_array(L: *mut lua_State, idx: c_int) -> bool {
 
 fn push_escaped_str(out: &mut String, text: &str) {
     let bytes = text.as_bytes();
-    let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b >= 0x20 && b != b'"' && b != b'\\' {
-            i += 1;
-            continue;
+        let run = scan_json_unescaped(&bytes[i..]);
+        if run > 0 {
+            out.push_str(&text[i..i + run]);
+            i += run;
+            if i >= bytes.len() {
+                break;
+            }
         }
-        if i > start {
-            out.push_str(&text[start..i]);
-        }
-        match b {
+        match bytes[i] {
             b'"' => out.push_str("\\\""),
             b'\\' => out.push_str("\\\\"),
             0x08 => out.push_str("\\b"),
@@ -85,10 +85,6 @@ fn push_escaped_str(out: &mut String, text: &str) {
             }
         }
         i += 1;
-        start = i;
-    }
-    if start < bytes.len() {
-        out.push_str(&text[start..]);
     }
 }
 
@@ -311,30 +307,35 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         let start = self.pos;
 
-        // Fast path: scan for closing quote without escapes.
-        let mut p = start;
-        while p < self.src.len() {
-            let b = self.src[p];
-            if b == b'"' {
-                let slice = &self.src[start..p];
-                self.pos = p + 1;
-                if let Ok(valid) = std::str::from_utf8(slice) {
-                    return Ok(Cow::Borrowed(valid));
-                }
-                return Ok(Cow::Owned(String::from_utf8_lossy(slice).into_owned()));
-            }
-            if b == b'\\' {
-                break;
-            }
-            if b < 0x20 {
-                return Err(());
-            }
-            p += 1;
-        }
+        // Fast path: SIMD scan for closing quote without escapes.
+        let (rel, all_ascii) = scan_json_string_fast(&self.src[start..]);
+        let p = start + rel;
         if p >= self.src.len() {
             return Err(());
         }
+        let stop = self.src[p];
+        if stop == b'"' {
+            let slice = &self.src[start..p];
+            self.pos = p + 1;
+            if all_ascii {
+                return Ok(Cow::Borrowed(unsafe {
+                    std::str::from_utf8_unchecked(slice)
+                }));
+            }
+            if let Ok(valid) = std::str::from_utf8(slice) {
+                return Ok(Cow::Borrowed(valid));
+            }
+            return Ok(Cow::Owned(String::from_utf8_lossy(slice).into_owned()));
+        }
+        if stop < 0x20 {
+            return Err(());
+        }
+        self.parse_string_slow(start, p)
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn parse_string_slow(&mut self, start: usize, p: usize) -> Result<Cow<'a, str>, ()> {
         // Slow path: string contains escape sequences.
         let mut out = String::with_capacity((p - start).saturating_add(16));
         if p > start {
@@ -397,16 +398,9 @@ impl<'a> Parser<'a> {
                     _ => return Err(()),
                 }
             } else {
-                let run_start = self.pos;
-                self.pos += 1;
-                while self.pos < self.src.len() {
-                    let c = self.src[self.pos];
-                    if c < 0x20 || c == b'"' || c == b'\\' {
-                        break;
-                    }
-                    self.pos += 1;
-                }
-                let chunk = &self.src[run_start..self.pos];
+                let run = scan_json_unescaped(&self.src[self.pos..]).max(1);
+                let chunk = &self.src[self.pos..self.pos + run];
+                self.pos += run;
                 match std::str::from_utf8(chunk) {
                     Ok(valid) => out.push_str(valid),
                     Err(_) => out.push_str(&String::from_utf8_lossy(chunk)),

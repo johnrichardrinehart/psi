@@ -1,6 +1,7 @@
 use crate::ghostty_vt::{
     OscHyperlinkEvent, classify_osc_hyperlink_cached, codepoint_width, scan_sgr_cached,
 };
+use crate::simd::{scan_ascii_word, scan_no_esc, scan_printable_ascii};
 
 const TAB_WIDTH: usize = 3;
 const UNDERLINE_OFF: &[u8] = b"\x1b[24m";
@@ -319,6 +320,14 @@ pub fn strip_ansi(text: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let mut i = 0;
     while i < text.len() {
+        let run = scan_no_esc(&text[i..]);
+        if run > 0 {
+            out.extend_from_slice(&text[i..i + run]);
+            i += run;
+            if i >= text.len() {
+                break;
+            }
+        }
         if let Some(next_i) = read_escape(text, i) {
             i = next_i;
         } else {
@@ -333,6 +342,14 @@ pub fn visible_width(text: &[u8]) -> usize {
     let mut i = 0;
     let mut width = 0;
     while i < text.len() {
+        let run = scan_printable_ascii(&text[i..]);
+        if run > 0 {
+            width += run;
+            i += run;
+            if i >= text.len() {
+                break;
+            }
+        }
         if let Some(next_i) = read_escape(text, i) {
             i = next_i;
         } else {
@@ -555,9 +572,27 @@ pub fn wrap_ansi(text: &[u8], width: usize, preserve_whitespace: bool) -> Vec<Ve
                 wrap.line_width = 0;
                 i = next_i;
             } else {
-                let (next_i, w) = next_cluster(text, i);
-                wrap.append_piece(&text[i..next_i], w);
-                i = next_i;
+                let run = scan_printable_ascii(&text[i..]);
+                if run > 0 {
+                    let mut off = 0;
+                    while off < run {
+                        if wrap.line_width >= wrap.width {
+                            wrap.push_line(false);
+                            wrap.line_width = 0;
+                            wrap.soft_wrapped = true;
+                        }
+                        let take = (run - off).min(wrap.width - wrap.line_width);
+                        wrap.line.extend_from_slice(&text[i + off..i + off + take]);
+                        wrap.line_width += take;
+                        wrap.soft_wrapped = false;
+                        off += take;
+                    }
+                    i += run;
+                } else {
+                    let (next_i, w) = next_cluster(text, i);
+                    wrap.append_piece(&text[i..next_i], w);
+                    i = next_i;
+                }
             }
         }
     } else {
@@ -581,10 +616,17 @@ pub fn wrap_ansi(text: &[u8], width: usize, preserve_whitespace: bool) -> Vec<Ve
                 wrap.pending_space_width += w.max(1);
                 i = next_i;
             } else {
-                let (next_i, w) = next_cluster(text, i);
-                wrap.word.extend_from_slice(&text[i..next_i]);
-                wrap.word_width += w;
-                i = next_i;
+                let run = scan_ascii_word(&text[i..]);
+                if run > 0 {
+                    wrap.word.extend_from_slice(&text[i..i + run]);
+                    wrap.word_width += run;
+                    i += run;
+                } else {
+                    let (next_i, w) = next_cluster(text, i);
+                    wrap.word.extend_from_slice(&text[i..next_i]);
+                    wrap.word_width += w;
+                    i = next_i;
+                }
             }
         }
         wrap.flush_word();

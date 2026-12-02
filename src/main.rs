@@ -9,6 +9,7 @@ mod lua_ffi;
 mod process;
 mod repl;
 mod session;
+mod simd;
 mod tui;
 mod tui_text;
 mod vm;

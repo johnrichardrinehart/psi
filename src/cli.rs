@@ -432,6 +432,8 @@ pub fn parse_args(raw_args: &[String]) -> Result<CliOptions, String> {
     Ok(opts)
 }
 
+#[cold]
+#[inline(never)]
 pub fn print_usage(program_name: &str) {
     let mut out = io::stdout().lock();
     let _ = write!(out, "usage: {program_name}");

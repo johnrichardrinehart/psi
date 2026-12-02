@@ -391,13 +391,10 @@ pub unsafe fn lfn_read_file_slice(L: *mut lua_State) -> c_int {
             saw_any = true;
             let mut pos = 0usize;
             while pos < n {
-                let rem = n - pos;
-                let base = read_buf.as_ptr().add(pos);
-                let nl = libc::memchr(base as *const libc::c_void, b'\n' as c_int, rem);
-                let (span, has_nl) = if !nl.is_null() {
-                    ((nl as usize) - (base as usize) + 1, true)
-                } else {
-                    (rem, false)
+                let slice = &read_buf[pos..n];
+                let (span, has_nl) = match crate::simd::find_newline(slice) {
+                    Some(idx) => (idx + 1, true),
+                    None => (slice.len(), false),
                 };
                 if line >= offset && (line - offset) < limit && !truncated {
                     let mut want = span;
