@@ -1,6 +1,9 @@
 build/
 build-*/
 build-configs/
+.zig-cache/
+zig-out/
+zig-out-*/
 result
 result-*
 
