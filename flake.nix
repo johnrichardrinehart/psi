@@ -570,16 +570,67 @@
               '';
             });
 
-        # Nixpkgs restricts roc's meta.platforms to x86_64-linux even though
-        # the compiler builds from source on aarch64-linux. Use cached pkgs.roc
-        # on x86_64-linux and override meta.platforms (skipping x86_64-oriented
-        # checkPhase) on other Linux architectures so aarch64-linux native
-        # builds evaluate cleanly without NIXPKGS_ALLOW_UNSUPPORTED_SYSTEM.
+        # Nixpkgs restricts roc's meta.platforms to x86_64-linux. Use cached
+        # pkgs.roc on x86_64-linux, and use the official prebuilt alpha4
+        # (exact same d73ea10 commit) linux_arm64 release binary on
+        # aarch64-linux so native aarch64 builds run in seconds without
+        # rebuilding Rust/LLVM/Zig from source.
         rocPkg =
           if system == "x86_64-linux" then
             pkgs.roc
+          else if system == "aarch64-linux" then
+            pkgs.stdenv.mkDerivation {
+              pname = "roc";
+              version = "0-alpha4";
+              src = pkgs.fetchurl {
+                url = "https://github.com/roc-lang/roc/releases/download/alpha4-rolling/roc-linux_arm64-alpha4-rolling.tar.gz";
+                hash = "sha256-lVWOK1VkufKxn7Ka199EDU73Fj3qVx/805QJ72eOzM8=";
+              };
+              dontBuild = true;
+              dontStrip = true;
+              nativeBuildInputs = [
+                pkgs.autoPatchelfHook
+                pkgs.makeBinaryWrapper
+              ];
+              buildInputs = [
+                pkgs.glibc.out
+                (lib.getLib pkgs.ncurses)
+                pkgs.stdenv.cc.cc.lib
+                (lib.getLib pkgs.zlib)
+                (lib.getLib pkgs.zstd)
+              ];
+              installPhase = ''
+                runHook preInstall
+                mkdir -p "$out/bin" "$out/lib"
+                install -m 755 roc "$out/bin/roc"
+                if [ -d lib ]; then
+                  cp -r lib/. "$out/lib/"
+                fi
+                runHook postInstall
+              '';
+              postInstall = ''
+                wrapProgram "$out/bin/roc" \
+                  --set NIX_GLIBC_PATH "${pkgs.glibc.out}/lib" \
+                  --set NIX_LIBGCC_S_PATH "${pkgs.stdenv.cc.cc.lib}/lib" \
+                  --prefix PATH : "${lib.makeBinPath [ pkgs.stdenv.cc ]}"
+              '';
+              meta = {
+                description = "Fast, friendly, functional programming language (alpha4 aarch64 binary)";
+                mainProgram = "roc";
+                homepage = "https://www.roc-lang.org/";
+                license = lib.licenses.upl;
+                platforms = [ "aarch64-linux" ];
+              };
+            }
           else
             (pkgs.callPackage "${nixpkgs}/pkgs/by-name/ro/roc/package.nix" { }).overrideAttrs (old: {
+              nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+                pkgs.writableTmpDirAsHomeHook
+              ];
+              preBuild = (old.preBuild or "") + ''
+                export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+                export ZIG_LOCAL_CACHE_DIR="$TMPDIR/zig-local-cache"
+              '';
               doCheck = false;
               meta = old.meta // {
                 platforms = lib.platforms.linux;
