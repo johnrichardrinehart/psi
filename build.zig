@@ -300,6 +300,7 @@ const LinkDepsConfig = struct {
     lua_pgo_generate: ?[]const u8,
     lua_pgo_use: ?[]const u8,
     pgo_rt_lib: ?[]const u8,
+    pgo_builtins_lib: ?[]const u8,
 };
 
 fn attachDeps(b: *std.Build, mod: *std.Build.Module, cfg: LinkDepsConfig) !void {
@@ -350,6 +351,9 @@ fn attachDeps(b: *std.Build, mod: *std.Build.Module, cfg: LinkDepsConfig) !void 
         });
         if (cfg.pgo_rt_lib) |rt| {
             mod.addObjectFile(.{ .cwd_relative = rt });
+        }
+        if (cfg.pgo_builtins_lib) |builtins| {
+            mod.addObjectFile(.{ .cwd_relative = builtins });
         }
     } else {
         if (cfg.lua_include) |inc| {
@@ -414,6 +418,7 @@ pub fn build(b: *std.Build) !void {
         .lua_pgo_generate = b.option([]const u8, "lua-pgo-generate", "directory for Stage 1 LLVM PGO profile generation"),
         .lua_pgo_use = b.option([]const u8, "lua-pgo-use", "path to merged LLVM .profdata for Stage 2 PGO"),
         .pgo_rt_lib = b.option([]const u8, "pgo-rt-lib", "path to libclang_rt.profile-<arch>.a for Stage 1 PGO"),
+        .pgo_builtins_lib = b.option([]const u8, "pgo-builtins-lib", "path to libclang_rt.builtins-<arch>.a for Stage 1 PGO outline atomics"),
     };
 
     const options = b.addOptions();

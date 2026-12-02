@@ -237,6 +237,9 @@
                       pgo_rt_candidates=("${pkgs.llvmPackages_21.compiler-rt}"/lib/linux/libclang_rt.profile-*.a)
                       pgo_rt_lib="''${pgo_rt_candidates[0]:-}"
                       test -n "$pgo_rt_lib"
+                      pgo_builtins_candidates=("${pkgs.llvmPackages_21.compiler-rt}"/lib/linux/libclang_rt.builtins-*.a)
+                      pgo_builtins_lib="''${pgo_builtins_candidates[0]:-}"
+                      test -n "$pgo_builtins_lib"
                       pgo_stage1="$TMPDIR/pgo-stage1"
                       pgo_raw="$TMPDIR/pgo-raw"
                       pgo_home="$TMPDIR/pgo-home"
@@ -247,6 +250,7 @@
                         -Dlto=false \
                         -Dlua-pgo-generate="$pgo_raw" \
                         -Dpgo-rt-lib="$pgo_rt_lib" \
+                        -Dpgo-builtins-lib="$pgo_builtins_lib" \
                         "''${common_flags[@]}"
 
                       patchelf \
