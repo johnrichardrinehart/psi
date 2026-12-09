@@ -56,6 +56,22 @@ fn slice_feed(chunk: const u8[:]) {
         return;
     }
 
+    // Fast path: before requested window, count newlines in one linear pass and
+    // skip the chunk when the window starts after it.
+    if slice_st.line < slice_st.offset {
+        var nl: i64 = 0;
+        for b in chunk {
+            if b == '\n' {
+                nl += 1;
+            }
+        }
+        if slice_st.line + nl <= slice_st.offset {
+            slice_st.total_lines += nl;
+            slice_st.line += nl;
+            return;
+        }
+    }
+
     var pos: i64 = 0;
     while pos < n {
         // Find next newline from pos

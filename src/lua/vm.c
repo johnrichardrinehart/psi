@@ -1066,27 +1066,27 @@ static int lfn_read_file_slice(lua_State *L) {
         lua_pushnil(L);
         return 1;
     }
-    FILE *f = fopen(path, "rb");
-    if (!f) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
         lua_pushnil(L);
         return 1;
     }
 
     psi_gs_slice_begin((gs_i64)offset, (gs_i64)limit, (gs_i64)max_bytes);
-    unsigned char read_buffer[8192];
-    size_t read_count = 0u;
-    while ((read_count = fread(read_buffer, 1u, sizeof(read_buffer), f)) > 0u) {
-        psi_gs_slice_feed(psi_sl_from_buf((const char *)read_buffer, read_count));
-        if (read_count < sizeof(read_buffer)) {
+    unsigned char read_buffer[65536];
+    for (;;) {
+        ssize_t r = read(fd, read_buffer, sizeof(read_buffer));
+        if (r > 0) {
+            psi_gs_slice_feed(psi_sl_from_buf((const char *)read_buffer, (size_t)r));
+        } else if (r == 0) {
             break;
+        } else if (errno != EINTR) {
+            close(fd);
+            lua_pushnil(L);
+            return 1;
         }
     }
-    if (ferror(f)) {
-        fclose(f);
-        lua_pushnil(L);
-        return 1;
-    }
-    fclose(f);
+    close(fd);
     psi_gs_slice_finish();
 
     __typeof__(psi_gs_slice_state()) st = psi_gs_slice_state();

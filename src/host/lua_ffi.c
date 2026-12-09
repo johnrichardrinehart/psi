@@ -200,7 +200,10 @@ uint64_t psi_c_format_f64_ptr(double val, r_i64 out_len) {
         long long iv = (long long)val;
         n = snprintf(g_f64_buf, sizeof(g_f64_buf), "%lld", iv);
     } else {
-        n = snprintf(g_f64_buf, sizeof(g_f64_buf), "%.17g", val);
+        n = snprintf(g_f64_buf, sizeof(g_f64_buf), "%.15g", val);
+        if (n < 0 || (size_t)n >= sizeof(g_f64_buf) || strtod(g_f64_buf, NULL) != val) {
+            n = snprintf(g_f64_buf, sizeof(g_f64_buf), "%.17g", val);
+        }
     }
     if (n < 0 || (size_t)n >= sizeof(g_f64_buf)) {
         g_f64_buf[0] = '0';
