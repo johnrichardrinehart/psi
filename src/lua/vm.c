@@ -6,11 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <zlib.h>
-#include <cjson/cJSON.h>
-#if PSI_ENABLE_REPL_EDITLINE
-#include <editline/readline.h>
-#endif
+#include "psi/goose_bridge.h"
 #include <lua.h>
 #include <lauxlib.h>
 #include <lualib.h>
@@ -48,7 +44,6 @@
 #include "psi/runtime.h"
 #include "psi/session.h"
 #include "psi/vm.h"
-#include "psi/wcwidth.h"
 
 #ifndef PSI_ENABLE_TUI
 #define PSI_ENABLE_TUI 0
@@ -100,99 +95,61 @@ static char *psi_vm_current_cwd(void) {
     }
 }
 
-static int psi_vm_is_abs_path(const char *path) {
-    if (path == NULL || path[0] == '\0')
-        return 0;
-    if (path[0] == '/')
-        return 1;
-    if (isalpha((unsigned char)path[0]) && path[1] == ':' && (path[2] == '/' || path[2] == '\\')) {
-        return 1;
+static char *psi_vm_dup_gs(const uint8_t *ptr, gs_i64 len) {
+    size_t n = (ptr != NULL && len > 0) ? (size_t)len : 0u;
+    char *out = (char *)malloc(n + 1u);
+    if (out == NULL) {
+        return NULL;
     }
-    return 0;
+    if (n > 0u) {
+        memcpy(out, ptr, n);
+    }
+    out[n] = '\0';
+    return out;
 }
 
 static char *psi_vm_path_join(const char *base, const char *name) {
-    size_t base_len;
-    size_t name_len;
-    size_t need_sep;
-    char *out;
-
-    if (name == NULL)
+    gs_i64 len = 0;
+    if (name == NULL) {
         return base != NULL ? psi_strdup(base) : NULL;
-    if (base == NULL || base[0] == '\0' || psi_vm_is_abs_path(name) || strcmp(base, ".") == 0) {
-        return psi_strdup(name);
     }
-    if (name[0] == '\0')
-        return psi_strdup(base);
-
-    base_len = strlen(base);
-    name_len = strlen(name);
-    need_sep = (base[base_len - 1u] == '/' || base[base_len - 1u] == '\\') ? 0u : 1u;
-    if (base_len > (size_t)-1 - need_sep)
-        return NULL;
-    if (name_len > (size_t)-1 - base_len - need_sep - 1u)
-        return NULL;
-    out = (char *)malloc(base_len + need_sep + name_len + 1u);
-    if (out == NULL)
-        return NULL;
-    memcpy(out, base, base_len);
-    if (need_sep)
-        out[base_len] = '/';
-    memcpy(out + base_len + need_sep, name, name_len + 1u);
-    return out;
+    const uint8_t *p = psi_gs_path_join(psi_sl_from_cstr(base), psi_sl_from_cstr(name), &len);
+    return psi_vm_dup_gs(p, len);
 }
 
 static char *psi_vm_expand_path(const char *path) {
-    const char *home;
-    const char *p;
-    char *out;
-
-    if (path == NULL)
+    if (path == NULL) {
         return NULL;
-    p = path;
-    if (p[0] == '@')
-        p++;
-    if (p[0] != '~' || (p[1] != '\0' && p[1] != '/'))
-        return psi_strdup(p);
-    home = getenv("HOME");
-    if (home == NULL || home[0] == '\0')
-        return psi_strdup(p);
-    if (p[1] == '\0')
-        return psi_strdup(home);
-    out = psi_vm_path_join(home, p + 2);
-    return out;
+    }
+    const char *home = getenv("HOME");
+    gs_i64 len = 0;
+    const uint8_t *p = psi_gs_path_expand(psi_sl_from_cstr(path), psi_sl_from_cstr(home), &len);
+    return psi_vm_dup_gs(p, len);
 }
 
 static char *psi_vm_resolve_path(const char *path) {
-    char *expanded;
-    char *cwd;
-    char *out;
-
-    expanded = psi_vm_expand_path(path);
-    if (expanded == NULL)
-        return NULL;
-    if (psi_vm_is_abs_path(expanded))
-        return expanded;
-    cwd = psi_vm_current_cwd();
-    if (cwd == NULL) {
-        free(expanded);
+    if (path == NULL) {
         return NULL;
     }
-    out = psi_vm_path_join(cwd, expanded);
+    const char *home = getenv("HOME");
+    char *cwd = psi_vm_current_cwd();
+    if (cwd == NULL) {
+        return NULL;
+    }
+    gs_i64 len = 0;
+    const uint8_t *p = psi_gs_path_resolve(
+        psi_sl_from_cstr(path), psi_sl_from_cstr(home), psi_sl_from_cstr(cwd), &len);
     free(cwd);
-    free(expanded);
-    return out;
+    return psi_vm_dup_gs(p, len);
 }
 
 static char *psi_vm_realpath(const char *path) {
 #ifndef _WIN32
-    char *expanded;
-    char *resolved;
-
-    expanded = psi_vm_expand_path(path);
-    if (expanded == NULL)
+    char *expanded = psi_vm_expand_path(path);
+    if (expanded == NULL) {
         return NULL;
-    resolved = realpath(expanded, NULL);
+    }
+    char *resolved = realpath(expanded, NULL);
     free(expanded);
     return resolved;
 #else
@@ -201,32 +158,9 @@ static char *psi_vm_realpath(const char *path) {
 }
 
 static char *psi_vm_parent_directory(const char *path) {
-    size_t end;
-    size_t i;
-    size_t len;
-    char *out;
-
-    if (path == NULL || path[0] == '\0')
-        return psi_strdup(".");
-    end = strlen(path);
-    while (end > 1u && (path[end - 1u] == '/' || path[end - 1u] == '\\'))
-        end--;
-    i = end;
-    while (i > 0u && path[i - 1u] != '/' && path[i - 1u] != '\\')
-        i--;
-    if (i == 0u)
-        return psi_strdup(".");
-    while (i > 1u && (path[i - 1u] == '/' || path[i - 1u] == '\\'))
-        i--;
-    if (i == 1u && (path[0] == '/' || path[0] == '\\'))
-        return psi_strdup("/");
-    len = i;
-    out = (char *)malloc(len + 1u);
-    if (out == NULL)
-        return NULL;
-    memcpy(out, path, len);
-    out[len] = '\0';
-    return out;
+    gs_i64 len = 0;
+    const uint8_t *p = psi_gs_path_parent(psi_sl_from_cstr(path), &len);
+    return psi_vm_dup_gs(p, len);
 }
 
 static int psi_vm_file_exists(const char *path) {
@@ -364,14 +298,6 @@ static void psi_vm_session_mark_retained(const struct psi_session *session) {
 #endif
 }
 
-/* ------------------------------------------------------------------
- * cJSON <-> Lua table conversion
- * ------------------------------------------------------------------ */
-
-static cJSON *psi_vm_lua_value_to_json(lua_State *L, int idx, int depth);
-static char psi_vm_json_null;
-static void psi_vm_push_json_value(lua_State *L, const cJSON *v, int preserve);
-
 #if PSI_ENABLE_TUI
 static int psi_vm_require_tui(lua_State *L) {
     struct psi_host_context *host = PSI_VM_HOST(L);
@@ -384,244 +310,10 @@ static int psi_vm_require_tui(lua_State *L) {
 #endif
 
 static void psi_vm_mark_array(lua_State *L) {
-    /* Assumes target table is at top of stack. Attaches __jsontype = "array"
-     * so an empty array round-trips cleanly. */
     lua_newtable(L);
-    lua_pushstring(L, "array");
+    lua_pushlstring(L, "array", 5u);
     lua_setfield(L, -2, "__jsontype");
     lua_setmetatable(L, -2);
-}
-
-static void psi_vm_push_json_value(lua_State *L, const cJSON *v, int preserve) {
-    if (!lua_checkstack(L, 8)) {
-        luaL_error(L, "JSON nesting exceeds Lua stack capacity");
-        return;
-    }
-    if (cJSON_IsObject(v)) {
-        const cJSON *item;
-        int object_index;
-        int order_index = 0;
-        int n = 1;
-        lua_newtable(L);
-        object_index = lua_gettop(L);
-        if (preserve) {
-            lua_newtable(L);
-            order_index = lua_gettop(L);
-        }
-        for (item = v->child; item != NULL; item = item->next) {
-            const char *key = item->string ? item->string : "";
-            psi_vm_push_json_value(L, item, preserve);
-            lua_setfield(L, object_index, key);
-            if (preserve) {
-                lua_pushstring(L, key);
-                lua_rawseti(L, order_index, n++);
-            }
-        }
-        if (preserve) {
-            lua_newtable(L);
-            lua_pushstring(L, "object");
-            lua_setfield(L, -2, "__jsontype");
-            lua_pushvalue(L, order_index);
-            lua_setfield(L, -2, "__jsonorder");
-            lua_setmetatable(L, object_index);
-            lua_pop(L, 1);
-        }
-        return;
-    }
-    if (cJSON_IsArray(v)) {
-        const cJSON *item;
-        int idx = 1;
-        lua_newtable(L);
-        psi_vm_mark_array(L);
-        for (item = v->child; item != NULL; item = item->next) {
-            psi_vm_push_json_value(L, item, preserve);
-            lua_rawseti(L, -2, idx++);
-        }
-        return;
-    }
-    if (cJSON_IsString(v) && v->valuestring != NULL) {
-        lua_pushstring(L, v->valuestring);
-        return;
-    }
-    if (cJSON_IsBool(v)) {
-        lua_pushboolean(L, cJSON_IsTrue(v) ? 1 : 0);
-        return;
-    }
-    if (cJSON_IsNumber(v)) {
-        double d = v->valuedouble;
-        if (d == d && d >= (double)LUA_MININTEGER && d <= (double)LUA_MAXINTEGER) {
-            lua_Integer i = (lua_Integer)d;
-            if (d == (double)i) {
-                lua_pushinteger(L, i);
-            } else {
-                lua_pushnumber(L, d);
-            }
-        } else {
-            lua_pushnumber(L, d);
-        }
-        return;
-    }
-    if (preserve) {
-        lua_pushlightuserdata(L, (void *)&psi_vm_json_null);
-    } else {
-        lua_pushnil(L);
-    }
-}
-
-static int psi_vm_table_is_array(lua_State *L, int idx) {
-    lua_Integer count;
-    lua_Integer i;
-
-    idx = lua_absindex(L, idx);
-    if (lua_getmetatable(L, idx)) {
-        lua_getfield(L, -1, "__jsontype");
-        if (lua_type(L, -1) == LUA_TSTRING) {
-            const char *tag = lua_tostring(L, -1);
-            int tag_array = tag && strcmp(tag, "array") == 0;
-            int tag_object = tag && strcmp(tag, "object") == 0;
-            lua_pop(L, 2);
-            if (tag_array)
-                return 1;
-            if (tag_object)
-                return 0;
-        } else {
-            lua_pop(L, 2);
-        }
-    }
-
-    count = 0;
-    lua_pushnil(L);
-    while (lua_next(L, idx) != 0) {
-        if (lua_type(L, -2) == LUA_TSTRING) {
-            lua_pop(L, 2);
-            return 0;
-        }
-        count++;
-        lua_pop(L, 1);
-    }
-    if (count == 0)
-        return 0;
-    for (i = 1; i <= count; i++) {
-        int is_nil;
-        lua_rawgeti(L, idx, i);
-        is_nil = lua_isnil(L, -1);
-        lua_pop(L, 1);
-        if (is_nil)
-            return 0;
-    }
-    return 1;
-}
-
-static cJSON *psi_vm_lua_value_to_json(lua_State *L, int idx, int depth) {
-    int t;
-    idx = lua_absindex(L, idx);
-    t = lua_type(L, idx);
-
-    /* Cycle and depth guard: recursive tables would otherwise overflow
-     * the C stack. Mirrors cJSON's CJSON_NESTING_LIMIT. */
-    if (depth <= 0)
-        return NULL;
-
-    if (t == LUA_TSTRING) {
-        return cJSON_CreateString(lua_tostring(L, idx));
-    }
-    if (t == LUA_TBOOLEAN) {
-        return cJSON_CreateBool(lua_toboolean(L, idx));
-    }
-    if (t == LUA_TNUMBER) {
-        if (lua_isinteger(L, idx)) {
-            return cJSON_CreateNumber((double)lua_tointeger(L, idx));
-        }
-        return cJSON_CreateNumber(lua_tonumber(L, idx));
-    }
-    if (t == LUA_TNIL) {
-        return cJSON_CreateNull();
-    }
-    if (t == LUA_TTABLE) {
-        /* Each recursion level pushes key/value pairs; without an
-         * explicit check the raw pushes write past the allocated Lua
-         * stack once the free reserve runs out. */
-        if (!lua_checkstack(L, 8))
-            return NULL;
-        if (psi_vm_table_is_array(L, idx)) {
-            cJSON *arr;
-            lua_Integer n, i;
-            arr = cJSON_CreateArray();
-            if (arr == NULL)
-                return NULL;
-            n = (lua_Integer)lua_rawlen(L, idx);
-            for (i = 1; i <= n; i++) {
-                cJSON *item;
-                lua_rawgeti(L, idx, i);
-                item = psi_vm_lua_value_to_json(L, -1, depth - 1);
-                lua_pop(L, 1);
-                if (item == NULL) {
-                    cJSON_Delete(arr);
-                    return NULL;
-                }
-                cJSON_AddItemToArray(arr, item);
-            }
-            return arr;
-        }
-        {
-            cJSON *obj;
-            obj = cJSON_CreateObject();
-            if (obj == NULL)
-                return NULL;
-            /* Ordered objects preserve prompt-section order and unknown
-             * session fields across read/write cycles. Ordinary tables keep
-             * their existing encoding behavior. */
-            if (lua_getmetatable(L, idx)) {
-                lua_getfield(L, -1, "__jsonorder");
-                if (lua_istable(L, -1)) {
-                    lua_Integer n = (lua_Integer)lua_rawlen(L, -1);
-                    lua_Integer i;
-                    int order_index = lua_gettop(L);
-                    for (i = 1; i <= n; i++) {
-                        const char *key;
-                        lua_rawgeti(L, order_index, i);
-                        key = lua_tostring(L, -1);
-                        if (key != NULL && cJSON_GetObjectItemCaseSensitive(obj, key) == NULL) {
-                            cJSON *item;
-                            lua_getfield(L, idx, key);
-                            if (!lua_isnil(L, -1)) {
-                                item = psi_vm_lua_value_to_json(L, -1, depth - 1);
-                                if (item == NULL) {
-                                    lua_pop(L, 4);
-                                    cJSON_Delete(obj);
-                                    return NULL;
-                                }
-                                cJSON_AddItemToObject(obj, key, item);
-                            }
-                            lua_pop(L, 1);
-                        }
-                        lua_pop(L, 1);
-                    }
-                }
-                lua_pop(L, 2);
-            }
-            lua_pushnil(L);
-            while (lua_next(L, idx) != 0) {
-                /* skip metadata-ish keys, and non-string keys */
-                if (lua_type(L, -2) == LUA_TSTRING) {
-                    const char *key = lua_tostring(L, -2);
-                    if (key && strcmp(key, "__kind") != 0 && strcmp(key, "__jsontype") != 0 &&
-                        cJSON_GetObjectItemCaseSensitive(obj, key) == NULL) {
-                        cJSON *item = psi_vm_lua_value_to_json(L, -1, depth - 1);
-                        if (item == NULL) {
-                            lua_pop(L, 2);
-                            cJSON_Delete(obj);
-                            return NULL;
-                        }
-                        cJSON_AddItemToObject(obj, key, item);
-                    }
-                }
-                lua_pop(L, 1);
-            }
-            return obj;
-        }
-    }
-    return cJSON_CreateNull();
 }
 
 /* ------------------------------------------------------------------
@@ -794,13 +486,6 @@ static void psi_vm_invoke_registry_callback2(lua_State *L, int ref, const char *
 extern int psi_tui_suspend_terminal(void);
 extern int psi_tui_resume_terminal(void);
 
-static int psi_vm_tui_frame_active = 0;
-static char **psi_vm_tui_previous_lines = NULL;
-static size_t psi_vm_tui_previous_line_count = 0u;
-static long psi_vm_tui_previous_top = PSI_VM_TUI_FIRST_TERMINAL_CELL;
-static long psi_vm_tui_previous_cursor_row = 0;
-static long psi_vm_tui_previous_cursor_col = 0;
-static int psi_vm_tui_previous_cursor_visible = 0;
 static int psi_vm_tui_discard_escape_final = 0;
 static unsigned char psi_vm_tui_input_buf[4096];
 static size_t psi_vm_tui_input_pos = 0u;
@@ -815,19 +500,7 @@ static void psi_vm_tui_reset_input_state(void) {
 }
 
 static void psi_vm_tui_reset_render_cache(void) {
-    if (psi_vm_tui_previous_lines != NULL) {
-        size_t i;
-        for (i = 0u; i < psi_vm_tui_previous_line_count; i++) {
-            free(psi_vm_tui_previous_lines[i]);
-        }
-        free(psi_vm_tui_previous_lines);
-    }
-    psi_vm_tui_previous_lines = NULL;
-    psi_vm_tui_previous_line_count = 0u;
-    psi_vm_tui_previous_top = PSI_VM_TUI_FIRST_TERMINAL_CELL;
-    psi_vm_tui_previous_cursor_row = 0;
-    psi_vm_tui_previous_cursor_col = 0;
-    psi_vm_tui_previous_cursor_visible = 0;
+    psi_gs_tui_reset_render_cache();
 }
 
 static int psi_vm_tui_fill_input(int timeout_ms) {
@@ -867,98 +540,12 @@ static void psi_vm_tui_write(const char *text) {
     }
 }
 
-static void psi_vm_tui_printf(const char *format, ...) {
-    char stack_buffer[1024];
-    char *buffer;
-    int length;
-    va_list args;
-
-    va_start(args, format);
-    length = vsnprintf(stack_buffer, sizeof(stack_buffer), format, args);
-    va_end(args);
-    if (length < 0) {
-        return;
-    }
-    if ((size_t)length < sizeof(stack_buffer)) {
-        psi_tui_write_terminal(stack_buffer, (size_t)length);
-        return;
-    }
-    buffer = (char *)malloc((size_t)length + 1u);
-    if (buffer == NULL) {
-        return;
-    }
-    va_start(args, format);
-    vsnprintf(buffer, (size_t)length + 1u, format, args);
-    va_end(args);
-    psi_tui_write_terminal(buffer, (size_t)length);
-    free(buffer);
-}
-
-static void psi_vm_tui_write_frame_line_text(const char *text) {
-    const char *chunk;
-    const char *cursor;
-
-    chunk = text != NULL ? text : "";
-    cursor = chunk;
-    while (*cursor != '\0') {
-        if (*cursor == '\r' || *cursor == '\n') {
-            if (cursor > chunk) {
-                psi_tui_write_terminal(chunk, (size_t)(cursor - chunk));
-            }
-            psi_tui_write_terminal(" ", 1u);
-            if (*cursor == '\r' && cursor[1] == '\n') {
-                cursor++;
-            }
-            cursor++;
-            chunk = cursor;
-        } else {
-            cursor++;
-        }
-    }
-    if (cursor > chunk) {
-        psi_tui_write_terminal(chunk, (size_t)(cursor - chunk));
-    }
-}
-
 static void psi_vm_tui_draw_raw_line(long row, const char *text) {
-    psi_vm_tui_printf("\033[%ld;%dH%s", row, PSI_VM_TUI_FIRST_TERMINAL_CELL, PSI_VM_TUI_CLEAR_LINE);
-    psi_vm_tui_write_frame_line_text(text);
-    psi_vm_tui_write(PSI_VM_TUI_RESET_STYLE);
-}
-
-static void psi_vm_tui_draw_frame_line(long row, const char *text) {
-    psi_vm_tui_printf("\033[%ld;%dH%s", row, PSI_VM_TUI_FIRST_TERMINAL_CELL, PSI_VM_TUI_CLEAR_LINE);
-    psi_vm_tui_write_frame_line_text(text);
-    psi_vm_tui_write(PSI_VM_TUI_RESET_STYLE);
-    psi_vm_tui_write(PSI_VM_TUI_CLOSE_OSC8);
-}
-
-static int psi_vm_tui_is_csi_final(int ch) {
-    return ch >= 0x40 && ch <= 0x7e;
-}
-
-static int psi_vm_tui_is_orphan_escape_final(int ch) {
-    return ch == '~' || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
-}
-
-static int psi_vm_tui_escape_sequence_complete(const char *buffer, size_t length) {
-    if (buffer == NULL || length == 0u) {
-        return 1;
+    gs_i64 len = 0;
+    const uint8_t *out = psi_gs_tui_format_draw_raw_line((gs_i64)row, psi_sl_from_cstr(text), &len);
+    if (out != NULL && len > 0) {
+        psi_tui_write_terminal((const char *)out, (size_t)len);
     }
-    if (buffer[0] == '[') {
-        size_t i;
-
-        for (i = 1u; i < length; i++) {
-            if (psi_vm_tui_is_csi_final((unsigned char)buffer[i])) {
-                return 1;
-            }
-        }
-        return 0;
-    }
-    if (buffer[0] == 'O') {
-        return length >= 2u;
-    }
-    return 1;
 }
 
 static int psi_vm_tui_suspend(void) {
@@ -986,231 +573,36 @@ static int psi_vm_tui_suspend(void) {
 
 static int psi_vm_tui_collect_escape_sequence(
     char *buffer, size_t buffer_size, int restore_timeout_ms) {
-    size_t length;
-    int timeout_ms;
-
+    size_t length = 0u;
+    int timeout_ms = PSI_VM_TUI_ESCAPE_INITIAL_TIMEOUT_MS;
     if (buffer == NULL || buffer_size == 0u) {
         return 0;
     }
-
-    length = 0u;
     buffer[0] = '\0';
-    /* An ESC byte can be a lone Escape key or the prefix of a terminal sequence. */
-    timeout_ms = PSI_VM_TUI_ESCAPE_INITIAL_TIMEOUT_MS;
     for (;;) {
-        int ch;
-
-        ch = psi_vm_tui_read_byte(timeout_ms);
-        if (ch < 0) {
-            break;
-        }
-        if (length + 1u >= buffer_size) {
+        int ch = psi_vm_tui_read_byte(timeout_ms);
+        if (ch < 0 || length + 1u >= buffer_size) {
             break;
         }
         buffer[length++] = (char)ch;
         buffer[length] = '\0';
-        if (psi_vm_tui_escape_sequence_complete(buffer, length)) {
+        if (psi_gs_tui_escape_complete(psi_sl_from_buf(buffer, length))) {
             break;
         }
         timeout_ms = PSI_VM_TUI_ESCAPE_CONTINUE_TIMEOUT_MS;
     }
-
     PSI_UNUSED(restore_timeout_ms);
     return (int)length;
 }
 
-static const char *psi_vm_tui_escape_sequence_key(const char *sequence) {
-    unsigned int first;
-    unsigned int second;
-    unsigned int third;
-    unsigned int button;
-    unsigned int column;
-    unsigned int row;
-    char final;
-
-    if (sequence == NULL || sequence[0] == '\0') {
-        return "escape";
-    }
-    if (strcmp(sequence, "b") == 0 || strcmp(sequence, "B") == 0) {
-        return "alt-b";
-    }
-    if (strcmp(sequence, "f") == 0 || strcmp(sequence, "F") == 0) {
-        return "alt-f";
-    }
-    if (strcmp(sequence, "d") == 0 || strcmp(sequence, "D") == 0) {
-        return "alt-d";
-    }
-    if (strcmp(sequence, "y") == 0 || strcmp(sequence, "Y") == 0) {
-        return "alt-y";
-    }
-    if (strcmp(sequence, "\b") == 0 || strcmp(sequence, "\177") == 0) {
-        return "alt-backspace";
-    }
-    if (strcmp(sequence, "\r") == 0 || strcmp(sequence, "\n") == 0) {
-        return "alt-enter";
-    }
-    if (strcmp(sequence, "[A") == 0 || strcmp(sequence, "OA") == 0) {
-        return "up";
-    }
-    if (strcmp(sequence, "[B") == 0 || strcmp(sequence, "OB") == 0) {
-        return "down";
-    }
-    if (strcmp(sequence, "[C") == 0 || strcmp(sequence, "OC") == 0) {
-        return "right";
-    }
-    if (strcmp(sequence, "[D") == 0 || strcmp(sequence, "OD") == 0) {
-        return "left";
-    }
-    if (strcmp(sequence, "[Z") == 0) {
-        return "shift-tab";
-    }
-    if (strcmp(sequence, "[H") == 0 || strcmp(sequence, "OH") == 0 ||
-        strcmp(sequence, "[1~") == 0 || strcmp(sequence, "[7~") == 0) {
-        return "home";
-    }
-    if (strcmp(sequence, "[F") == 0 || strcmp(sequence, "OF") == 0 ||
-        strcmp(sequence, "[4~") == 0 || strcmp(sequence, "[8~") == 0) {
-        return "end";
-    }
-    if (strcmp(sequence, "[3~") == 0) {
-        return "delete";
-    }
-    /* Bracketed paste markers (ESC[200~ / ESC[201~): Lua buffers the bytes
-     * between them into one editor buffer (pi parity). */
-    if (strcmp(sequence, "[200~") == 0) {
-        return "paste-start";
-    }
-    if (strcmp(sequence, "[201~") == 0) {
-        return "paste-end";
-    }
-    if (strcmp(sequence, "[5~") == 0) {
-        return "page-up";
-    }
-    if (strcmp(sequence, "[6~") == 0) {
-        return "page-down";
-    }
-    /* Common CSI modified-arrow form: ESC [ 1 ; <modifier> <arrow>. */
-    if (sscanf(sequence, "[%u;%u%c", &first, &second, &final) == 3 &&
-        first == PSI_VM_TUI_CSI_PRIMARY_PARAM && second == PSI_VM_TUI_MODIFIER_CTRL) {
-        if (final == 'A') {
-            return "ctrl-up";
-        }
-        if (final == 'B') {
-            return "ctrl-down";
-        }
-        if (final == 'C') {
-            return "ctrl-right";
-        }
-        if (final == 'D') {
-            return "ctrl-left";
-        }
-    }
-    if (sscanf(sequence, "[%u;%u%c", &first, &second, &final) == 3 &&
-        first == PSI_VM_TUI_CSI_PRIMARY_PARAM && second == PSI_VM_TUI_MODIFIER_ALT) {
-        if (final == 'A') {
-            return "alt-up";
-        }
-        if (final == 'B') {
-            return "alt-down";
-        }
-        if (final == 'C') {
-            return "alt-right";
-        }
-        if (final == 'D') {
-            return "alt-left";
-        }
-    }
-    if (sscanf(sequence, "[%u;%u%c", &first, &second, &final) == 3) {
-        if (first == 1u && second == PSI_VM_TUI_MODIFIER_CTRL && final == 'H') {
-            return "ctrl-home";
-        }
-        if (first == 1u && second == PSI_VM_TUI_MODIFIER_CTRL && final == 'F') {
-            return "ctrl-end";
-        }
-        if (first == 3u && second == PSI_VM_TUI_MODIFIER_ALT && final == '~') {
-            return "alt-delete";
-        }
-        if (first == 5u && second == PSI_VM_TUI_MODIFIER_CTRL && final == '~') {
-            return "ctrl-page-up";
-        }
-        if (first == 6u && second == PSI_VM_TUI_MODIFIER_CTRL && final == '~') {
-            return "ctrl-page-down";
-        }
-    }
-    if (sscanf(sequence, "[<%u;%u;%u%c", &button, &column, &row, &final) == 4 &&
-        (final == 'M' || final == 'm')) {
-        PSI_UNUSED(column);
-        PSI_UNUSED(row);
-        /* SGR mouse reports wheel direction in the low button bits. */
-        if (final == 'M' && (button & PSI_VM_TUI_MOUSE_WHEEL_FLAG) != 0u) {
-            if ((button & PSI_VM_TUI_MOUSE_BUTTON_MASK) == PSI_VM_TUI_MOUSE_WHEEL_UP) {
-                return (button & PSI_VM_TUI_MOUSE_ALT_FLAG) != 0u ? "alt-wheel-up" : "wheel-up";
-            }
-            if ((button & PSI_VM_TUI_MOUSE_BUTTON_MASK) == PSI_VM_TUI_MOUSE_WHEEL_DOWN) {
-                return (button & PSI_VM_TUI_MOUSE_ALT_FLAG) != 0u ? "alt-wheel-down" : "wheel-down";
-            }
-        }
-        return NULL;
-    }
-    if (sscanf(sequence, "[%u;%u;%u%c", &first, &second, &third, &final) == 4 && final == '~' &&
-        first == (unsigned int)PSI_VM_TUI_ESCAPE_BYTE && third == PSI_VM_TUI_LEGACY_ENTER_CODE &&
-        second >= PSI_VM_TUI_MODIFIER_SHIFT_MIN) {
-        if (second == PSI_VM_TUI_MODIFIER_ALT || second == PSI_VM_TUI_MODIFIER_ALT_SHIFT) {
-            return "alt-enter";
-        }
-        return "shift-enter";
-    }
-    if (sscanf(sequence, "[%u;%u%c", &first, &second, &final) == 3 &&
-        (final == 'u' || final == '~') &&
-        (first == PSI_VM_TUI_LEGACY_ENTER_CODE || first == PSI_VM_TUI_KITTY_SHIFT_ENTER_CODE) &&
-        second >= PSI_VM_TUI_MODIFIER_SHIFT_MIN) {
-        if (second == PSI_VM_TUI_MODIFIER_ALT || second == PSI_VM_TUI_MODIFIER_ALT_SHIFT) {
-            return "alt-enter";
-        }
-        return "shift-enter";
-    }
-    if (sscanf(sequence, "[%u;%u%c", &first, &second, &final) == 3 && final == 'u' && first == 9u &&
-        second == PSI_VM_TUI_MODIFIER_SHIFT) {
-        return "shift-tab";
-    }
-    if (sscanf(sequence, "[%u;%u%c", &first, &second, &final) == 3 && final == 'u' &&
-        first == 112u && second == PSI_VM_TUI_MODIFIER_SHIFT_CTRL) {
-        return "shift-ctrl-p";
-    }
-    /* Kitty CSI-u encoding for Ctrl-Minus, pi's default undo binding. */
-    if (sscanf(sequence, "[%u;%u%c", &first, &second, &final) == 3 && final == 'u' &&
-        first == 45u && second == PSI_VM_TUI_MODIFIER_CTRL) {
-        return "ctrl--";
-    }
-    return NULL;
-}
-
-static size_t psi_vm_tui_utf8_tail_len(unsigned int lead) {
-    if (lead < PSI_VM_TUI_UTF8_LEAD_TWO_MIN || lead > PSI_VM_TUI_UTF8_LEAD_FOUR_MAX) {
-        return 0u;
-    }
-    if (lead <= PSI_VM_TUI_UTF8_LEAD_TWO_MAX) {
-        return 1u;
-    }
-    if (lead <= PSI_VM_TUI_UTF8_LEAD_THREE_MAX) {
-        return 2u;
-    }
-    return 3u;
-}
-
 static int psi_vm_tui_read_utf8_tail(unsigned int lead, char *out, size_t out_size) {
-    size_t expected;
-    size_t i;
-
-    expected = psi_vm_tui_utf8_tail_len(lead);
+    size_t expected = (size_t)psi_gs_tui_utf8_tail_len((uint8_t)lead);
     if (out == NULL || out_size < PSI_VM_TUI_UTF8_TEXT_MIN_BUFFER || expected == 0u) {
         return 0;
     }
     out[0] = (char)lead;
-    for (i = 1u; i <= expected; i++) {
-        int ch;
-
-        ch = psi_vm_tui_read_byte(PSI_VM_TUI_UTF8_CONTINUE_TIMEOUT_MS);
+    for (size_t i = 1u; i <= expected; i++) {
+        int ch = psi_vm_tui_read_byte(PSI_VM_TUI_UTF8_CONTINUE_TIMEOUT_MS);
         if (ch < 0 ||
             (((unsigned int)ch) & PSI_VM_TUI_UTF8_CONTINUATION_MASK) !=
                 PSI_VM_TUI_UTF8_CONTINUATION_TAG) {
@@ -1226,30 +618,37 @@ static int psi_vm_tui_normalize_key(
     int ch, int restore_timeout_ms, struct psi_vm_tui_key_event *event) {
     char sequence[PSI_VM_TUI_ESCAPE_SEQUENCE_MAX];
     char ctrl_name[7];
-    const char *key_name;
 
     if (event == NULL) {
         return 0;
     }
     memset(event, 0, sizeof(*event));
 
-    if (psi_vm_tui_discard_escape_final && psi_vm_tui_is_orphan_escape_final(ch)) {
+    if (psi_vm_tui_discard_escape_final && psi_gs_tui_is_orphan_escape_final((uint8_t)ch)) {
         psi_vm_tui_discard_escape_final = 0;
         return 0;
     }
     psi_vm_tui_discard_escape_final = 0;
 
     if (ch == PSI_VM_TUI_ESCAPE_BYTE) {
-        psi_vm_tui_collect_escape_sequence(sequence, sizeof(sequence), restore_timeout_ms);
-        if (!psi_vm_tui_escape_sequence_complete(sequence, strlen(sequence))) {
+        int seq_len =
+            psi_vm_tui_collect_escape_sequence(sequence, sizeof(sequence), restore_timeout_ms);
+        if (!psi_gs_tui_escape_complete(psi_sl_from_buf(sequence, (size_t)seq_len))) {
             psi_vm_tui_discard_escape_final = 1;
             return 0;
         }
-        key_name = psi_vm_tui_escape_sequence_key(sequence);
-        if (key_name == NULL) {
+        gs_i64 klen = 0;
+        const uint8_t *kname =
+            psi_gs_tui_escape_key(psi_sl_from_buf(sequence, (size_t)seq_len), &klen);
+        if (kname == NULL || klen <= 0) {
             return 0;
         }
-        psi_vm_copy_truncated(event->key_name, sizeof(event->key_name), key_name);
+        size_t copy_n = (size_t)klen;
+        if (copy_n >= sizeof(event->key_name)) {
+            copy_n = sizeof(event->key_name) - 1u;
+        }
+        memcpy(event->key_name, kname, copy_n);
+        event->key_name[copy_n] = '\0';
         return 1;
     }
     if (ch == PSI_VM_TUI_BACKSPACE_DELETE || ch == PSI_VM_TUI_BACKSPACE_ASCII) {
@@ -1317,1060 +716,83 @@ static int lfn_log(lua_State *L) {
     return 0;
 }
 
-/* ------------------------------------------------------------------
- * Terminal text primitives. These intentionally do not require TUI mode:
- * no-tui builds still need the same wrapping and width semantics for tests
- * and for any caller rendering terminal text off-screen.
- * ------------------------------------------------------------------ */
-
-#define PSI_VM_TEXT_BUILDER_INITIAL_CAP 64u
-#define PSI_VM_TEXT_ESC_BYTE 0x1bu
-#define PSI_VM_TEXT_BEL_BYTE 0x07u
-#define PSI_VM_TEXT_TAB_BYTE 0x09u
-#define PSI_VM_TEXT_SPACE_BYTE 0x20u
-#define PSI_VM_TEXT_CSI_FINAL_MIN 0x40u
-#define PSI_VM_TEXT_CSI_FINAL_MAX 0x7eu
-#define PSI_VM_TEXT_ASCII_LIMIT 0x80u
-#define PSI_VM_TEXT_UTF8_CONTINUATION_MIN 0x80u
-#define PSI_VM_TEXT_UTF8_CONTINUATION_MAX 0xbfu
-#define PSI_VM_TEXT_UTF8_CONTINUATION_BASE 0x80u
-#define PSI_VM_TEXT_UTF8_TWO_BYTE_MIN 0xc2u
-#define PSI_VM_TEXT_UTF8_TWO_BYTE_MAX 0xdfu
-#define PSI_VM_TEXT_UTF8_TWO_BYTE_BASE 0xc0u
-#define PSI_VM_TEXT_UTF8_THREE_BYTE_MIN 0xe0u
-#define PSI_VM_TEXT_UTF8_THREE_BYTE_MAX 0xefu
-#define PSI_VM_TEXT_UTF8_THREE_BYTE_BASE 0xe0u
-#define PSI_VM_TEXT_UTF8_FOUR_BYTE_MIN 0xf0u
-#define PSI_VM_TEXT_UTF8_FOUR_BYTE_MAX 0xf4u
-#define PSI_VM_TEXT_UTF8_FOUR_BYTE_BASE 0xf0u
-#define PSI_VM_TEXT_UTF8_PAYLOAD_BITS_PER_CONTINUATION 0x40u
-#define PSI_VM_TEXT_UTF8_THREE_BYTE_LEAD_MULTIPLIER 0x1000u
-#define PSI_VM_TEXT_UTF8_FOUR_BYTE_LEAD_MULTIPLIER 0x40000u
-#define PSI_VM_TEXT_CODEPOINT_NUL 0u
-#define PSI_VM_TEXT_CODEPOINT_NEWLINE 0x0au
-#define PSI_VM_TEXT_CODEPOINT_CARRIAGE_RETURN 0x0du
-#define PSI_VM_TEXT_CODEPOINT_TAB 0x09u
-#define PSI_VM_TEXT_CODEPOINT_C0_CONTROL_MAX 0x20u
-#define PSI_VM_TEXT_CODEPOINT_DELETE 0x7fu
-#define PSI_VM_TEXT_CODEPOINT_C1_CONTROL_MAX 0x9fu
-#define PSI_VM_TEXT_CODEPOINT_ZERO_WIDTH_NON_JOINER 0x200cu
-#define PSI_VM_TEXT_CODEPOINT_ZERO_WIDTH_JOINER 0x200du
-#define PSI_VM_TEXT_UNICODE_MAX 0x10ffffu
-#define PSI_VM_TEXT_WIDTH_ZERO 0
-#define PSI_VM_TEXT_WIDTH_NARROW 1
-#define PSI_VM_TEXT_WIDTH_WIDE 2
-#define PSI_VM_TEXT_WIDTH_TAB 3
-
-static const char PSI_VM_TEXT_UNDERLINE_OFF[] = "\033[24m";
-static const char PSI_VM_TEXT_OSC8_CLOSE_BEL[] = "\033]8;;\a";
-static const char PSI_VM_TEXT_OSC8_CLOSE_ST[] = "\033]8;;\033\\";
-
-struct psi_vm_text_builder {
-    char *data;
-    size_t len;
-    size_t cap;
-    lua_Alloc allocf;
-    void *alloc_ud;
-};
-
-struct psi_vm_text_wrap_context {
-    lua_State *L;
-    int table_index;
-    int line_count;
-    int line_width;
-    int word_width;
-    int pending_space;
-    int pending_space_width;
-    int soft_wrapped;
-    int width;
-    int active_underline;
-    int active_hyperlink_terminator;
-    struct psi_vm_text_builder line;
-    struct psi_vm_text_builder word;
-    struct psi_vm_text_builder active_sgr;
-    struct psi_vm_text_builder active_hyperlink;
-};
-
-static void psi_vm_text_builder_init(struct psi_vm_text_builder *b, lua_State *L) {
-    b->data = NULL;
-    b->len = 0u;
-    b->cap = 0u;
-    b->allocf = lua_getallocf(L, &b->alloc_ud);
-}
-
-static void psi_vm_text_builder_free(struct psi_vm_text_builder *b) {
-    if (b->data != NULL && b->allocf != NULL) {
-        b->allocf(b->alloc_ud, b->data, b->cap, 0u);
-    }
-    b->data = NULL;
-    b->len = 0u;
-    b->cap = 0u;
-}
-
-static void psi_vm_text_builder_clear(struct psi_vm_text_builder *b) {
-    b->len = 0u;
-    if (b->data != NULL) {
-        b->data[0] = '\0';
-    }
-}
-
-static int psi_vm_text_builder_reserve(struct psi_vm_text_builder *b, size_t extra) {
-    size_t needed;
-    size_t next_cap;
-    char *next;
-
-    if (extra > (size_t)-1 - b->len) {
-        return 0;
-    }
-    needed = b->len + extra + 1u;
-    if (needed <= b->cap && b->data != NULL) {
-        return 1;
-    }
-    next_cap = b->cap == 0u ? PSI_VM_TEXT_BUILDER_INITIAL_CAP : b->cap;
-    while (next_cap < needed) {
-        if (next_cap > ((size_t)-1 / 2u)) {
-            next_cap = needed;
-            break;
-        }
-        next_cap *= 2u;
-    }
-    if (b->allocf == NULL) {
-        return 0;
-    }
-    next = (char *)b->allocf(b->alloc_ud, b->data, b->cap, next_cap);
-    if (next == NULL) {
-        return 0;
-    }
-    b->data = next;
-    b->cap = next_cap;
-    return 1;
-}
-
-static int psi_vm_text_builder_append(struct psi_vm_text_builder *b, const char *text, size_t len) {
-    if (len == 0u) {
-        return 1;
-    }
-    if (!psi_vm_text_builder_reserve(b, len)) {
-        return 0;
-    }
-    if (b->data == NULL) {
-        return 0;
-    }
-    memcpy(b->data + b->len, text, len);
-    b->len += len;
-    b->data[b->len] = '\0';
-    return 1;
-}
-
-static int psi_vm_text_builder_append_char(struct psi_vm_text_builder *b, char ch) {
-    return psi_vm_text_builder_append(b, &ch, 1u);
-}
-
-static int psi_vm_text_read_escape(const char *text, size_t len, size_t i, size_t *next_i) {
-    size_t j;
-    unsigned char next_byte;
-    unsigned char byte;
-
-    if (i >= len || (unsigned char)text[i] != PSI_VM_TEXT_ESC_BYTE) {
-        return 0;
-    }
-    if (i + 1u >= len) {
-        *next_i = i + 1u;
-        return 1;
-    }
-    next_byte = (unsigned char)text[i + 1u];
-    if (next_byte == (unsigned char)'[') {
-        j = i + 2u;
-        while (j < len) {
-            byte = (unsigned char)text[j];
-            if (byte >= PSI_VM_TEXT_CSI_FINAL_MIN && byte <= PSI_VM_TEXT_CSI_FINAL_MAX) {
-                *next_i = j + 1u;
-                return 1;
-            }
-            j++;
-        }
-        *next_i = len;
-        return 1;
-    }
-    if (next_byte == (unsigned char)']' || next_byte == (unsigned char)'_') {
-        j = i + 2u;
-        while (j < len) {
-            byte = (unsigned char)text[j];
-            if (byte == PSI_VM_TEXT_BEL_BYTE) {
-                *next_i = j + 1u;
-                return 1;
-            }
-            if (byte == PSI_VM_TEXT_ESC_BYTE && j + 1u < len && text[j + 1u] == '\\') {
-                *next_i = j + 2u;
-                return 1;
-            }
-            j++;
-        }
-        *next_i = len;
-        return 1;
-    }
-    if (next_byte == (unsigned char)'=' || next_byte == (unsigned char)'>') {
-        *next_i = i + 2u;
-        return 1;
-    }
-    *next_i = i + 2u;
-    return 1;
-}
-
-static int psi_vm_text_hard_newline_end(const char *text, size_t len, size_t i, size_t *next_i) {
-    unsigned char byte;
-
-    if (i >= len) {
-        return 0;
-    }
-    byte = (unsigned char)text[i];
-    if (byte == PSI_VM_TEXT_CODEPOINT_CARRIAGE_RETURN) {
-        *next_i = i + 1u;
-        if (*next_i < len && (unsigned char)text[*next_i] == PSI_VM_TEXT_CODEPOINT_NEWLINE) {
-            *next_i += 1u;
-        }
-        return 1;
-    }
-    if (byte == PSI_VM_TEXT_CODEPOINT_NEWLINE) {
-        *next_i = i + 1u;
-        return 1;
-    }
-    return 0;
-}
-
-static unsigned long psi_vm_text_decode_utf8(
-    const char *text, size_t len, size_t i, size_t *next_i) {
-    unsigned char b1;
-    unsigned char b2;
-    unsigned char b3;
-    unsigned char b4;
-
-    if (i >= len) {
-        *next_i = i;
-        return PSI_VM_TEXT_CODEPOINT_NUL;
-    }
-    b1 = (unsigned char)text[i];
-    if (b1 < PSI_VM_TEXT_ASCII_LIMIT) {
-        *next_i = i + 1u;
-        return (unsigned long)b1;
-    }
-    b2 = i + 1u < len ? (unsigned char)text[i + 1u] : 0u;
-    b3 = i + 2u < len ? (unsigned char)text[i + 2u] : 0u;
-    b4 = i + 3u < len ? (unsigned char)text[i + 3u] : 0u;
-    if (b1 >= PSI_VM_TEXT_UTF8_TWO_BYTE_MIN && b1 <= PSI_VM_TEXT_UTF8_TWO_BYTE_MAX &&
-        b2 >= PSI_VM_TEXT_UTF8_CONTINUATION_MIN && b2 <= PSI_VM_TEXT_UTF8_CONTINUATION_MAX) {
-        *next_i = i + 2u;
-        return (unsigned long)((b1 - PSI_VM_TEXT_UTF8_TWO_BYTE_BASE) *
-                PSI_VM_TEXT_UTF8_PAYLOAD_BITS_PER_CONTINUATION +
-            (b2 - PSI_VM_TEXT_UTF8_CONTINUATION_BASE));
-    }
-    if (b1 >= PSI_VM_TEXT_UTF8_THREE_BYTE_MIN && b1 <= PSI_VM_TEXT_UTF8_THREE_BYTE_MAX &&
-        b2 >= PSI_VM_TEXT_UTF8_CONTINUATION_MIN && b2 <= PSI_VM_TEXT_UTF8_CONTINUATION_MAX &&
-        b3 >= PSI_VM_TEXT_UTF8_CONTINUATION_MIN && b3 <= PSI_VM_TEXT_UTF8_CONTINUATION_MAX) {
-        *next_i = i + 3u;
-        return (unsigned long)((b1 - PSI_VM_TEXT_UTF8_THREE_BYTE_BASE) *
-                PSI_VM_TEXT_UTF8_THREE_BYTE_LEAD_MULTIPLIER +
-            (b2 - PSI_VM_TEXT_UTF8_CONTINUATION_BASE) *
-                PSI_VM_TEXT_UTF8_PAYLOAD_BITS_PER_CONTINUATION +
-            (b3 - PSI_VM_TEXT_UTF8_CONTINUATION_BASE));
-    }
-    if (b1 >= PSI_VM_TEXT_UTF8_FOUR_BYTE_MIN && b1 <= PSI_VM_TEXT_UTF8_FOUR_BYTE_MAX &&
-        b2 >= PSI_VM_TEXT_UTF8_CONTINUATION_MIN && b2 <= PSI_VM_TEXT_UTF8_CONTINUATION_MAX &&
-        b3 >= PSI_VM_TEXT_UTF8_CONTINUATION_MIN && b3 <= PSI_VM_TEXT_UTF8_CONTINUATION_MAX &&
-        b4 >= PSI_VM_TEXT_UTF8_CONTINUATION_MIN && b4 <= PSI_VM_TEXT_UTF8_CONTINUATION_MAX) {
-        *next_i = i + 4u;
-        return (unsigned long)((b1 - PSI_VM_TEXT_UTF8_FOUR_BYTE_BASE) *
-                PSI_VM_TEXT_UTF8_FOUR_BYTE_LEAD_MULTIPLIER +
-            (b2 - PSI_VM_TEXT_UTF8_CONTINUATION_BASE) *
-                PSI_VM_TEXT_UTF8_THREE_BYTE_LEAD_MULTIPLIER +
-            (b3 - PSI_VM_TEXT_UTF8_CONTINUATION_BASE) *
-                PSI_VM_TEXT_UTF8_PAYLOAD_BITS_PER_CONTINUATION +
-            (b4 - PSI_VM_TEXT_UTF8_CONTINUATION_BASE));
-    }
-    *next_i = i + 1u;
-    return (unsigned long)b1;
-}
-
-static int psi_vm_text_in_range(unsigned long cp, unsigned long first, unsigned long last) {
-    return cp >= first && cp <= last;
-}
-
-static int psi_vm_text_is_regional_indicator(unsigned long cp) {
-    return psi_vm_text_in_range(cp, 0x1f1e6u, 0x1f1ffu);
-}
-
-static int psi_vm_text_is_emoji_modifier(unsigned long cp) {
-    return psi_vm_text_in_range(cp, 0x1f3fbu, 0x1f3ffu);
-}
-
-/* Unicode 17 Indic_Conjunct_Break=Linker. Keep this table in sync with
- * lua/psi/tui_text.lua: the Lua editor and the C rendering primitives must
- * agree on every byte boundary. */
-static int psi_vm_text_is_indic_linker(unsigned long cp) {
-    switch (cp) {
-    case 0x094du:
-    case 0x09cdu:
-    case 0x0acdu:
-    case 0x0b4du:
-    case 0x0c4du:
-    case 0x0d4du:
-    case 0x1039u:
-    case 0x17d2u:
-    case 0x1a60u:
-    case 0x1b44u:
-    case 0x1babu:
-    case 0xa9c0u:
-    case 0xaaf6u:
-    case 0x10a3fu:
-    case 0x11133u:
-    case 0x113d0u:
-    case 0x1193eu:
-    case 0x11a47u:
-    case 0x11a99u:
-    case 0x11f42u:
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static int psi_vm_text_is_indic_consonant(unsigned long cp) {
-    if (cp < 0x0915u || cp > 0x11f33u) {
-        return 0;
-    }
-    return psi_vm_text_in_range(cp, 0x0915u, 0x0939u) ||
-        psi_vm_text_in_range(cp, 0x0958u, 0x095fu) || psi_vm_text_in_range(cp, 0x0978u, 0x097fu) ||
-        psi_vm_text_in_range(cp, 0x0995u, 0x09a8u) || psi_vm_text_in_range(cp, 0x09aau, 0x09b0u) ||
-        cp == 0x09b2u || psi_vm_text_in_range(cp, 0x09b6u, 0x09b9u) ||
-        psi_vm_text_in_range(cp, 0x09dcu, 0x09ddu) || cp == 0x09dfu ||
-        psi_vm_text_in_range(cp, 0x09f0u, 0x09f1u) || psi_vm_text_in_range(cp, 0x0a95u, 0x0aa8u) ||
-        psi_vm_text_in_range(cp, 0x0aaau, 0x0ab0u) || psi_vm_text_in_range(cp, 0x0ab2u, 0x0ab3u) ||
-        psi_vm_text_in_range(cp, 0x0ab5u, 0x0ab9u) || cp == 0x0af9u ||
-        psi_vm_text_in_range(cp, 0x0b15u, 0x0b28u) || psi_vm_text_in_range(cp, 0x0b2au, 0x0b30u) ||
-        psi_vm_text_in_range(cp, 0x0b32u, 0x0b33u) || psi_vm_text_in_range(cp, 0x0b35u, 0x0b39u) ||
-        psi_vm_text_in_range(cp, 0x0b5cu, 0x0b5du) || cp == 0x0b5fu || cp == 0x0b71u ||
-        psi_vm_text_in_range(cp, 0x0c15u, 0x0c28u) || psi_vm_text_in_range(cp, 0x0c2au, 0x0c39u) ||
-        psi_vm_text_in_range(cp, 0x0c58u, 0x0c5au) || psi_vm_text_in_range(cp, 0x0d15u, 0x0d3au) ||
-        psi_vm_text_in_range(cp, 0x1000u, 0x102au) || cp == 0x103fu ||
-        psi_vm_text_in_range(cp, 0x1050u, 0x1055u) || psi_vm_text_in_range(cp, 0x105au, 0x105du) ||
-        cp == 0x1061u || psi_vm_text_in_range(cp, 0x1065u, 0x1066u) ||
-        psi_vm_text_in_range(cp, 0x106eu, 0x1070u) || psi_vm_text_in_range(cp, 0x1075u, 0x1081u) ||
-        cp == 0x108eu || psi_vm_text_in_range(cp, 0x1780u, 0x17b3u) ||
-        psi_vm_text_in_range(cp, 0x1a20u, 0x1a54u) || psi_vm_text_in_range(cp, 0x1b0bu, 0x1b0cu) ||
-        psi_vm_text_in_range(cp, 0x1b13u, 0x1b33u) || psi_vm_text_in_range(cp, 0x1b45u, 0x1b4cu) ||
-        psi_vm_text_in_range(cp, 0x1b83u, 0x1ba0u) || psi_vm_text_in_range(cp, 0x1baeu, 0x1bafu) ||
-        psi_vm_text_in_range(cp, 0x1bbbu, 0x1bbdu) || psi_vm_text_in_range(cp, 0xa989u, 0xa98bu) ||
-        psi_vm_text_in_range(cp, 0xa98fu, 0xa9b2u) || psi_vm_text_in_range(cp, 0xa9e0u, 0xa9e4u) ||
-        psi_vm_text_in_range(cp, 0xa9e7u, 0xa9efu) || psi_vm_text_in_range(cp, 0xa9fau, 0xa9feu) ||
-        psi_vm_text_in_range(cp, 0xaa60u, 0xaa6fu) || psi_vm_text_in_range(cp, 0xaa71u, 0xaa73u) ||
-        cp == 0xaa7au || psi_vm_text_in_range(cp, 0xaa7eu, 0xaa7fu) ||
-        psi_vm_text_in_range(cp, 0xaae0u, 0xaaeau) || psi_vm_text_in_range(cp, 0xabc0u, 0xabdau) ||
-        cp == 0x10a00u || psi_vm_text_in_range(cp, 0x10a10u, 0x10a13u) ||
-        psi_vm_text_in_range(cp, 0x10a15u, 0x10a17u) ||
-        psi_vm_text_in_range(cp, 0x10a19u, 0x10a35u) ||
-        psi_vm_text_in_range(cp, 0x11103u, 0x11126u) || cp == 0x11144u || cp == 0x11147u ||
-        psi_vm_text_in_range(cp, 0x11380u, 0x11389u) || cp == 0x1138bu || cp == 0x1138eu ||
-        psi_vm_text_in_range(cp, 0x11390u, 0x113b5u) ||
-        psi_vm_text_in_range(cp, 0x11900u, 0x11906u) || cp == 0x11909u ||
-        psi_vm_text_in_range(cp, 0x1190cu, 0x11913u) ||
-        psi_vm_text_in_range(cp, 0x11915u, 0x11916u) ||
-        psi_vm_text_in_range(cp, 0x11918u, 0x1192fu) || cp == 0x11a00u ||
-        psi_vm_text_in_range(cp, 0x11a0bu, 0x11a32u) || cp == 0x11a50u ||
-        psi_vm_text_in_range(cp, 0x11a5cu, 0x11a83u) ||
-        psi_vm_text_in_range(cp, 0x11f04u, 0x11f10u) ||
-        psi_vm_text_in_range(cp, 0x11f12u, 0x11f33u);
-}
-
-static int psi_vm_text_is_control(unsigned long cp) {
-    return cp < PSI_VM_TEXT_CODEPOINT_C0_CONTROL_MAX ||
-        psi_vm_text_in_range(
-            cp, PSI_VM_TEXT_CODEPOINT_DELETE, PSI_VM_TEXT_CODEPOINT_C1_CONTROL_MAX);
-}
-
-static int psi_vm_text_codepoint_width(unsigned long cp) {
-    int width;
-
-    if (cp == PSI_VM_TEXT_CODEPOINT_TAB) {
-        return PSI_VM_TEXT_WIDTH_TAB;
-    }
-    if (cp > PSI_VM_TEXT_UNICODE_MAX || psi_vm_text_is_control(cp)) {
-        return cp > PSI_VM_TEXT_UNICODE_MAX ? PSI_VM_TEXT_WIDTH_NARROW : PSI_VM_TEXT_WIDTH_ZERO;
-    }
-    width = psi_wcwidth((int)cp);
-    if (width <= 0) {
-        return PSI_VM_TEXT_WIDTH_ZERO;
-    }
-    if (width >= PSI_VM_TEXT_WIDTH_WIDE) {
-        return PSI_VM_TEXT_WIDTH_WIDE;
-    }
-    return PSI_VM_TEXT_WIDTH_NARROW;
-}
-
-static int psi_vm_text_is_zero_width_cluster_modifier(unsigned long cp) {
-    if (cp == PSI_VM_TEXT_CODEPOINT_ZERO_WIDTH_JOINER || cp > PSI_VM_TEXT_UNICODE_MAX ||
-        psi_vm_text_is_control(cp)) {
-        return 0;
-    }
-    return psi_vm_text_is_emoji_modifier(cp) || psi_wcwidth((int)cp) == PSI_VM_TEXT_WIDTH_ZERO;
-}
-
-static void psi_vm_text_next_cluster(
-    const char *text, size_t len, size_t i, size_t *next_i, int *cluster_width) {
-    size_t after;
-    unsigned long cp;
-    int indic_chain_valid;
-    int cluster_is_indic;
-    int indic_linker_pending;
-    int width;
-    int saw_zwj;
-
-    cp = psi_vm_text_decode_utf8(text, len, i, &after);
-    width = psi_vm_text_codepoint_width(cp);
-    cluster_is_indic = psi_vm_text_is_indic_consonant(cp);
-    indic_chain_valid = cluster_is_indic;
-    indic_linker_pending = 0;
-    if (psi_vm_text_is_regional_indicator(cp)) {
-        size_t after2;
-        unsigned long cp2;
-        width = PSI_VM_TEXT_WIDTH_WIDE;
-        cp2 = psi_vm_text_decode_utf8(text, len, after, &after2);
-        if (psi_vm_text_is_regional_indicator(cp2)) {
-            after = after2;
-        }
-    }
-
-    i = after;
-    saw_zwj = 0;
-    while (i < len) {
-        unsigned long next_cp;
-        size_t next_after;
-        next_cp = psi_vm_text_decode_utf8(text, len, i, &next_after);
-        if (indic_chain_valid && psi_vm_text_is_indic_linker(next_cp)) {
-            indic_linker_pending = 1;
-            i = next_after;
-        } else if (next_cp == PSI_VM_TEXT_CODEPOINT_ZERO_WIDTH_NON_JOINER) {
-            indic_chain_valid = 0;
-            indic_linker_pending = 0;
-            saw_zwj = 0;
-            i = next_after;
-        } else if (psi_vm_text_is_zero_width_cluster_modifier(next_cp)) {
-            i = next_after;
-        } else if (next_cp == PSI_VM_TEXT_CODEPOINT_ZERO_WIDTH_JOINER) {
-            /* ZWJ is an InCB extender, but without a preceding linker it does
-             * not join two Indic consonants (GB9c). */
-            if (!cluster_is_indic) {
-                saw_zwj = 1;
-            }
-            i = next_after;
-        } else if (indic_chain_valid && indic_linker_pending &&
-            psi_vm_text_is_indic_consonant(next_cp)) {
-            width += psi_vm_text_codepoint_width(next_cp);
-            indic_linker_pending = 0;
-            i = next_after;
-        } else if (saw_zwj) {
-            int next_width;
-            next_width = psi_vm_text_codepoint_width(next_cp);
-            if (next_width > width) {
-                width = next_width;
-            }
-            if (width < PSI_VM_TEXT_WIDTH_WIDE) {
-                width = PSI_VM_TEXT_WIDTH_WIDE;
-            }
-            saw_zwj = 0;
-            i = next_after;
-        } else {
-            break;
-        }
-    }
-    *next_i = i;
-    *cluster_width = width;
-}
-
-static int psi_vm_text_visible_width_bytes(const char *text, size_t len) {
-    size_t i;
-    int width;
-
-    i = 0u;
-    width = 0;
-    while (i < len) {
-        size_t next_i = i;
-        int cluster_width;
-        if (!psi_vm_text_read_escape(text, len, i, &next_i)) {
-            psi_vm_text_next_cluster(text, len, i, &next_i, &cluster_width);
-            width += cluster_width;
-        }
-        i = next_i;
-    }
-    return width;
-}
-
-static int psi_vm_text_sgr_resets(const char *seq, size_t len) {
-    size_t i;
-    int value;
-    int saw_digit;
-
-    if (len < 3u || (unsigned char)seq[0] != PSI_VM_TEXT_ESC_BYTE || seq[1] != '[' ||
-        seq[len - 1u] != 'm') {
-        return 0;
-    }
-    if (len == 3u) {
-        return 1;
-    }
-    i = 2u;
-    value = 0;
-    saw_digit = 0;
-    while (i + 1u < len) {
-        unsigned char ch;
-        ch = (unsigned char)seq[i];
-        if (ch >= (unsigned char)'0' && ch <= (unsigned char)'9') {
-            value = value * 10 + (int)(ch - (unsigned char)'0');
-            saw_digit = 1;
-        } else {
-            if (saw_digit && value == 0) {
-                return 1;
-            }
-            value = 0;
-            saw_digit = 0;
-        }
-        i++;
-    }
-    return saw_digit && value == 0;
-}
-
-/* Parse one numeric SGR parameter and advance past its digits. */
-static int psi_vm_text_parse_sgr_value(const char *seq, size_t len, size_t *i, int *value) {
-    int saw_digit = 0;
-    int parsed = 0;
-    while (*i + 1u < len) {
-        unsigned char ch;
-        ch = (unsigned char)seq[*i];
-        if (ch < (unsigned char)'0' || ch > (unsigned char)'9') {
-            break;
-        }
-        parsed = parsed * 10 + (int)(ch - (unsigned char)'0');
-        saw_digit = 1;
-        (*i)++;
-    }
-    *value = saw_digit ? parsed : 0;
-    return saw_digit;
-}
-
-static void psi_vm_text_update_sgr_flags(
-    struct psi_vm_text_wrap_context *ctx, const char *seq, size_t len) {
-    size_t i = 2u;
-
-    if (len < 3u || (unsigned char)seq[0] != PSI_VM_TEXT_ESC_BYTE || seq[1] != '[' ||
-        seq[len - 1u] != 'm') {
-        return;
-    }
-    if (psi_vm_text_sgr_resets(seq, len)) {
-        ctx->active_underline = 0;
-        return;
-    }
-    while (i + 1u < len) {
-        int code;
-        if (seq[i] == ';') {
-            i++;
-            continue;
-        }
-        if (!psi_vm_text_parse_sgr_value(seq, len, &i, &code)) {
-            i++;
-            continue;
-        }
-        if (code == 0) {
-            ctx->active_underline = 0;
-        } else if (code == 4) {
-            ctx->active_underline = 1;
-        } else if (code == 24) {
-            ctx->active_underline = 0;
-        } else if (code == 38 || code == 48) {
-            int mode;
-            if (i + 1u < len && seq[i] == ';') {
-                i++;
-            }
-            if (psi_vm_text_parse_sgr_value(seq, len, &i, &mode)) {
-                int remaining;
-                remaining = mode == 5 ? 1 : mode == 2 ? 3 : 0;
-                while (remaining > 0 && i + 1u < len) {
-                    int ignored;
-                    if (seq[i] == ';') {
-                        i++;
-                    }
-                    if (!psi_vm_text_parse_sgr_value(seq, len, &i, &ignored)) {
-                        break;
-                    }
-                    remaining--;
-                }
-            }
-        }
-    }
-}
-
-static int psi_vm_text_update_active_osc8(
-    struct psi_vm_text_wrap_context *ctx, const char *seq, size_t len) {
-    size_t payload_start;
-    size_t payload_end;
-
-    if (len < 5u || (unsigned char)seq[0] != PSI_VM_TEXT_ESC_BYTE || seq[1] != ']' ||
-        seq[2] != '8' || seq[3] != ';') {
-        return 1;
-    }
-    payload_start = 4u;
-    while (payload_start < len && seq[payload_start] != ';') {
-        payload_start++;
-    }
-    if (payload_start >= len) {
-        return 1;
-    }
-    payload_start++;
-    if ((unsigned char)seq[len - 1u] == PSI_VM_TEXT_BEL_BYTE) {
-        payload_end = len - 1u;
-        ctx->active_hyperlink_terminator = PSI_VM_TEXT_BEL_BYTE;
-    } else if ((unsigned char)seq[len - 2u] == PSI_VM_TEXT_ESC_BYTE && seq[len - 1u] == '\\') {
-        payload_end = len - 2u;
-        ctx->active_hyperlink_terminator = '\\';
-    } else {
-        return 1;
-    }
-    if (payload_end <= payload_start) {
-        psi_vm_text_builder_clear(&ctx->active_hyperlink);
-        ctx->active_hyperlink_terminator = 0;
-        return 1;
-    }
-    psi_vm_text_builder_clear(&ctx->active_hyperlink);
-    return psi_vm_text_builder_append(&ctx->active_hyperlink, seq, len);
-}
-
-static int psi_vm_text_update_active_sgr(
-    struct psi_vm_text_wrap_context *ctx, const char *seq, size_t len) {
-    if (len < 3u || (unsigned char)seq[0] != PSI_VM_TEXT_ESC_BYTE || seq[1] != '[' ||
-        seq[len - 1u] != 'm') {
-        return 1;
-    }
-    psi_vm_text_update_sgr_flags(ctx, seq, len);
-    if (psi_vm_text_sgr_resets(seq, len)) {
-        psi_vm_text_builder_clear(&ctx->active_sgr);
-        return 1;
-    }
-    return psi_vm_text_builder_append(&ctx->active_sgr, seq, len);
-}
-
-static int psi_vm_text_update_active_escape(
-    struct psi_vm_text_wrap_context *ctx, const char *seq, size_t len) {
-    if (len >= 2u && (unsigned char)seq[0] == PSI_VM_TEXT_ESC_BYTE && seq[1] == '[') {
-        return psi_vm_text_update_active_sgr(ctx, seq, len);
-    }
-    if (len >= 2u && (unsigned char)seq[0] == PSI_VM_TEXT_ESC_BYTE && seq[1] == ']') {
-        return psi_vm_text_update_active_osc8(ctx, seq, len);
-    }
-    return 1;
-}
-
-static int psi_vm_text_update_active_from_text(
-    struct psi_vm_text_wrap_context *ctx, const char *text, size_t len) {
-    size_t i;
-
-    i = 0u;
-    while (i < len) {
-        size_t next_i = i;
-        if (psi_vm_text_read_escape(text, len, i, &next_i)) {
-            if (!psi_vm_text_update_active_escape(ctx, text + i, next_i - i)) {
-                return 0;
-            }
-        } else {
-            next_i = i + 1u;
-        }
-        i = next_i;
-    }
-    return 1;
-}
-
-static void psi_vm_text_wrap_context_init(
-    struct psi_vm_text_wrap_context *ctx, lua_State *L, int table_index, int width) {
-    ctx->L = L;
-    ctx->table_index = table_index;
-    ctx->line_count = 0;
-    ctx->line_width = 0;
-    ctx->word_width = 0;
-    ctx->pending_space = 0;
-    ctx->pending_space_width = 0;
-    ctx->soft_wrapped = 0;
-    ctx->width = width;
-    ctx->active_underline = 0;
-    ctx->active_hyperlink_terminator = 0;
-    psi_vm_text_builder_init(&ctx->line, L);
-    psi_vm_text_builder_init(&ctx->word, L);
-    psi_vm_text_builder_init(&ctx->active_sgr, L);
-    psi_vm_text_builder_init(&ctx->active_hyperlink, L);
-}
-
-static void psi_vm_text_wrap_context_free(struct psi_vm_text_wrap_context *ctx) {
-    psi_vm_text_builder_free(&ctx->line);
-    psi_vm_text_builder_free(&ctx->word);
-    psi_vm_text_builder_free(&ctx->active_sgr);
-    psi_vm_text_builder_free(&ctx->active_hyperlink);
-}
-
-static int psi_vm_text_wrap_push_line(struct psi_vm_text_wrap_context *ctx, int final_line) {
-    if (!final_line && ctx->line.len > 0u && ctx->active_underline) {
-        if (!psi_vm_text_builder_append(
-                &ctx->line, PSI_VM_TEXT_UNDERLINE_OFF, sizeof(PSI_VM_TEXT_UNDERLINE_OFF) - 1u)) {
-            return 0;
-        }
-    }
-    if (!final_line && ctx->line.len > 0u && ctx->active_hyperlink.len > 0u) {
-        const char *close;
-        size_t close_len;
-        close = ctx->active_hyperlink_terminator == PSI_VM_TEXT_BEL_BYTE ?
-            PSI_VM_TEXT_OSC8_CLOSE_BEL :
-            PSI_VM_TEXT_OSC8_CLOSE_ST;
-        close_len = ctx->active_hyperlink_terminator == PSI_VM_TEXT_BEL_BYTE ?
-            sizeof(PSI_VM_TEXT_OSC8_CLOSE_BEL) - 1u :
-            sizeof(PSI_VM_TEXT_OSC8_CLOSE_ST) - 1u;
-        if (!psi_vm_text_builder_append(&ctx->line, close, close_len)) {
-            return 0;
-        }
-    }
-    ctx->line_count++;
-    lua_pushlstring(ctx->L, ctx->line.data != NULL ? ctx->line.data : "", ctx->line.len);
-    lua_rawseti(ctx->L, ctx->table_index, (lua_Integer)ctx->line_count);
-    psi_vm_text_builder_clear(&ctx->line);
-    if (!final_line && ctx->active_sgr.len > 0u) {
-        if (!psi_vm_text_builder_append(&ctx->line, ctx->active_sgr.data, ctx->active_sgr.len)) {
-            return 0;
-        }
-    }
-    if (!final_line && ctx->active_hyperlink.len > 0u) {
-        if (!psi_vm_text_builder_append(
-                &ctx->line, ctx->active_hyperlink.data, ctx->active_hyperlink.len)) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int psi_vm_text_wrap_append_piece(
-    struct psi_vm_text_wrap_context *ctx, const char *piece, size_t piece_len, int piece_width) {
-    if (piece_width == 0) {
-        return psi_vm_text_builder_append(&ctx->line, piece, piece_len);
-    }
-    if (ctx->line_width > 0 && ctx->line_width + piece_width > ctx->width) {
-        if (!psi_vm_text_wrap_push_line(ctx, 0)) {
-            return 0;
-        }
-        ctx->line_width = 0;
-        ctx->soft_wrapped = 1;
-    }
-    if (!psi_vm_text_builder_append(&ctx->line, piece, piece_len)) {
-        return 0;
-    }
-    ctx->line_width += piece_width;
-    ctx->soft_wrapped = 0;
-    return 1;
-}
-
-static int psi_vm_text_wrap_flush_word(struct psi_vm_text_wrap_context *ctx) {
-    if (ctx->word.len == 0u) {
-        return 1;
-    }
-    if (ctx->pending_space) {
-        /* Preserve the full whitespace run so indentation is not collapsed.
-         * Mirrors pi's wrapTextWithAnsi: whitespace is kept verbatim except
-         * when it would begin a soft-wrapped continuation line, where it is
-         * dropped ("don't start new line with whitespace"). A whitespace run
-         * at the true start of a source line (line_width == 0 and not
-         * soft-wrapped) is retained as leading indentation. */
-        int space_width = ctx->pending_space_width > 0 ? ctx->pending_space_width : 1;
-        if (ctx->line_width == 0 && ctx->soft_wrapped) {
-            /* Suppress leading whitespace on a soft-wrapped line. */
-        } else if (ctx->line_width > 0 &&
-            ctx->line_width + space_width + ctx->word_width > ctx->width) {
-            /* Space plus the following word overflows: wrap instead. */
-            if (!psi_vm_text_wrap_push_line(ctx, 0)) {
-                return 0;
-            }
-            ctx->line_width = 0;
-            ctx->soft_wrapped = 1;
-        } else {
-            int k;
-            for (k = 0; k < space_width; k++) {
-                if (!psi_vm_text_builder_append_char(&ctx->line, (char)PSI_VM_TEXT_SPACE_BYTE)) {
-                    return 0;
-                }
-            }
-            ctx->line_width += space_width;
-        }
-    }
-    ctx->pending_space = 0;
-    ctx->pending_space_width = 0;
-
-    if (ctx->word_width <= ctx->width) {
-        if (!psi_vm_text_wrap_append_piece(ctx, ctx->word.data, ctx->word.len, ctx->word_width)) {
-            return 0;
-        }
-        if (!psi_vm_text_update_active_from_text(ctx, ctx->word.data, ctx->word.len)) {
-            return 0;
-        }
-    } else {
-        size_t j;
-        j = 0u;
-        while (j < ctx->word.len) {
-            size_t next_j = j;
-            if (psi_vm_text_read_escape(ctx->word.data, ctx->word.len, j, &next_j)) {
-                if (!psi_vm_text_builder_append(&ctx->line, ctx->word.data + j, next_j - j)) {
-                    return 0;
-                }
-                if (!psi_vm_text_update_active_escape(ctx, ctx->word.data + j, next_j - j)) {
-                    return 0;
-                }
-            } else {
-                int cluster_width;
-                psi_vm_text_next_cluster(ctx->word.data, ctx->word.len, j, &next_j, &cluster_width);
-                if (!psi_vm_text_wrap_append_piece(
-                        ctx, ctx->word.data + j, next_j - j, cluster_width)) {
-                    return 0;
-                }
-            }
-            j = next_j;
-        }
-    }
-
-    /* Scratch: clear but keep capacity for the next word. */
-    psi_vm_text_builder_clear(&ctx->word);
-    ctx->word_width = 0;
-    return 1;
-}
-
-static int psi_vm_text_wrap_preserve(
-    struct psi_vm_text_wrap_context *ctx, const char *text, size_t len) {
-    size_t i;
-
-    i = 0u;
-    while (i < len) {
-        size_t next_i;
-
-        next_i = i;
-        if (psi_vm_text_read_escape(text, len, i, &next_i)) {
-            if (!psi_vm_text_builder_append(&ctx->line, text + i, next_i - i)) {
-                return 0;
-            }
-            if (!psi_vm_text_update_active_escape(ctx, text + i, next_i - i)) {
-                return 0;
-            }
-        } else if (psi_vm_text_hard_newline_end(text, len, i, &next_i)) {
-            if (!psi_vm_text_wrap_push_line(ctx, 0)) {
-                return 0;
-            }
-            ctx->line_width = 0;
-        } else {
-            int cluster_width;
-
-            psi_vm_text_next_cluster(text, len, i, &next_i, &cluster_width);
-            if (!psi_vm_text_wrap_append_piece(ctx, text + i, next_i - i, cluster_width)) {
-                return 0;
-            }
-        }
-        i = next_i;
-    }
-    return 1;
-}
+/* Terminal text primitives powered by src/goose/vt_text.goose + libghostty-vt. */
 
 static int lfn_cell_width(lua_State *L) {
-    lua_Integer cp;
-    int width;
+    lua_Integer cp = luaL_checkinteger(L, 1);
+    lua_pushinteger(L, (lua_Integer)psi_gs_vt_cell_width((gs_i64)cp));
+    return 1;
+}
 
-    cp = luaL_checkinteger(L, 1);
-    if (cp < 0 || cp > (lua_Integer)PSI_VM_TEXT_UNICODE_MAX) {
-        lua_pushinteger(L, PSI_VM_TEXT_WIDTH_NARROW);
-        return 1;
-    }
-    width = psi_wcwidth((int)cp);
-    if (width < PSI_VM_TEXT_WIDTH_ZERO) {
-        width = PSI_VM_TEXT_WIDTH_ZERO;
-    }
-    lua_pushinteger(L, (lua_Integer)width);
+static int lfn_vt_paste_is_safe(lua_State *L) {
+    size_t len = 0u;
+    const char *text = luaL_optlstring(L, 1, "", &len);
+    lua_pushboolean(L, psi_gs_vt_paste_is_safe(psi_sl_from_buf(text, len)) ? 1 : 0);
     return 1;
 }
 
 static int lfn_tui_text_strip_ansi(lua_State *L) {
-    size_t len;
-    size_t i;
-    const char *text;
-    luaL_Buffer buffer;
-
-    text = luaL_optlstring(L, 1, "", &len);
-    luaL_buffinit(L, &buffer);
-    i = 0u;
-    while (i < len) {
-        size_t next_i = i;
-        if (!psi_vm_text_read_escape(text, len, i, &next_i)) {
-            luaL_addchar(&buffer, text[i]);
-            next_i = i + 1u;
-        }
-        i = next_i;
-    }
-    luaL_pushresult(&buffer);
+    size_t len = 0u;
+    const char *text = luaL_optlstring(L, 1, "", &len);
+    gs_i64 out_len = 0;
+    const uint8_t *out = psi_gs_vt_strip_ansi(psi_sl_from_buf(text, len), &out_len);
+    lua_pushlstring(L, out != NULL ? (const char *)out : "", out_len > 0 ? (size_t)out_len : 0u);
     return 1;
 }
 
 static int lfn_tui_text_visible_width(lua_State *L) {
-    size_t len;
-    const char *text;
-
-    text = luaL_optlstring(L, 1, "", &len);
-    lua_pushinteger(L, (lua_Integer)psi_vm_text_visible_width_bytes(text, len));
+    size_t len = 0u;
+    const char *text = luaL_optlstring(L, 1, "", &len);
+    lua_pushinteger(L, (lua_Integer)psi_gs_vt_visible_width(psi_sl_from_buf(text, len)));
     return 1;
 }
 
 static int lfn_tui_text_byte_index_for_width(lua_State *L) {
-    size_t len;
-    size_t i;
-    const char *text;
-    lua_Integer width_arg;
-    lua_Integer start;
-    lua_Integer finish;
-    int width;
-    int seen;
-
-    text = luaL_optlstring(L, 1, "", &len);
-    width_arg = luaL_optinteger(L, 2, 0);
-    start = luaL_optinteger(L, 3, 0);
-    finish = luaL_optinteger(L, 4, (lua_Integer)len);
+    size_t len = 0u;
+    const char *text = luaL_optlstring(L, 1, "", &len);
+    lua_Integer width = luaL_optinteger(L, 2, 0);
+    lua_Integer start = luaL_optinteger(L, 3, 0);
+    lua_Integer finish = luaL_optinteger(L, 4, (lua_Integer)len);
     if (finish < 0 || (size_t)finish > len) {
         finish = (lua_Integer)len;
     }
-    len = (size_t)finish;
-    i = start < 0 ? 0u : (size_t)start;
-    if (i > len) {
-        i = len;
-    }
-    width = width_arg < 0 ? 0 : (int)width_arg;
-    if (width <= 0) {
-        lua_pushinteger(L, (lua_Integer)i);
-        return 1;
-    }
-    seen = 0;
-    while (i < len) {
-        size_t next_i = i;
-        int cluster_width;
-        if (!psi_vm_text_read_escape(text, len, i, &next_i)) {
-            psi_vm_text_next_cluster(text, len, i, &next_i, &cluster_width);
-            if (seen + cluster_width > width) {
-                lua_pushinteger(L, (lua_Integer)i);
-                return 1;
-            }
-            seen += cluster_width;
-        }
-        i = next_i;
-    }
-    lua_pushinteger(L, (lua_Integer)len);
+    gs_i64 idx = psi_gs_vt_byte_index_for_width(
+        psi_sl_from_buf(text, len), (gs_i64)width, (gs_i64)start, (gs_i64)finish);
+    lua_pushinteger(L, (lua_Integer)idx);
     return 1;
 }
 
 static int lfn_tui_text_pad_line(lua_State *L) {
-    size_t len;
-    const char *text;
-    lua_Integer width_arg;
-    int width;
-    int visible_width;
-    int spaces;
-    luaL_Buffer buffer;
-
-    text = luaL_optlstring(L, 1, "", &len);
-    width_arg = luaL_optinteger(L, 2, 1);
-    width = width_arg < 1 ? 1 : (int)width_arg;
-    visible_width = psi_vm_text_visible_width_bytes(text, len);
-    spaces = width > visible_width ? width - visible_width : 0;
-    luaL_buffinit(L, &buffer);
-    luaL_addlstring(&buffer, text, len);
-    while (spaces > 0) {
-        luaL_addchar(&buffer, ' ');
-        spaces--;
-    }
-    luaL_pushresult(&buffer);
+    size_t len = 0u;
+    const char *text = luaL_optlstring(L, 1, "", &len);
+    lua_Integer width = luaL_optinteger(L, 2, 1);
+    gs_i64 out_len = 0;
+    const uint8_t *out = psi_gs_vt_pad_line(psi_sl_from_buf(text, len), (gs_i64)width, &out_len);
+    lua_pushlstring(L, out != NULL ? (const char *)out : "", out_len > 0 ? (size_t)out_len : 0u);
     return 1;
 }
 
 static int lfn_tui_text_wrap_ansi(lua_State *L) {
-    size_t len;
-    const char *text;
-    lua_Integer width_arg;
-    int width;
-    int ok;
-    int table_index;
-    int preserve_whitespace;
-    struct psi_vm_text_wrap_context wrap;
-
-    text = luaL_optlstring(L, 1, "", &len);
-    width_arg = luaL_optinteger(L, 2, 1);
-    width = width_arg < 1 ? 1 : (int)width_arg;
-    preserve_whitespace = 0;
+    size_t len = 0u;
+    const char *text = luaL_optlstring(L, 1, "", &len);
+    lua_Integer width = luaL_optinteger(L, 2, 1);
+    int preserve_ws = 0;
     if (lua_istable(L, 3)) {
         lua_getfield(L, 3, "preserve_whitespace");
-        preserve_whitespace = lua_toboolean(L, -1);
+        preserve_ws = lua_toboolean(L, -1);
         lua_pop(L, 1);
     }
     lua_newtable(L);
-    table_index = lua_gettop(L);
-    psi_vm_text_wrap_context_init(&wrap, L, table_index, width);
-    ok = 1;
-
-    if (preserve_whitespace) {
-        ok = psi_vm_text_wrap_preserve(&wrap, text, len);
-    } else {
-        size_t i;
-
-        i = 0u;
-        while (ok && i < len) {
-            size_t next_i = i;
-            if (psi_vm_text_read_escape(text, len, i, &next_i)) {
-                ok = psi_vm_text_builder_append(&wrap.word, text + i, next_i - i);
-            } else {
-                int cluster_width;
-                if (psi_vm_text_hard_newline_end(text, len, i, &next_i)) {
-                    ok = psi_vm_text_wrap_flush_word(&wrap) && psi_vm_text_wrap_push_line(&wrap, 0);
-                    wrap.line_width = 0;
-                    wrap.pending_space = 0;
-                    wrap.pending_space_width = 0;
-                    /* A hard newline starts a fresh source line, so leading
-                     * whitespace on it must be preserved (not treated as a
-                     * soft-wrap continuation). */
-                    wrap.soft_wrapped = 0;
-                } else if ((unsigned char)text[i] == PSI_VM_TEXT_SPACE_BYTE ||
-                    (unsigned char)text[i] == PSI_VM_TEXT_TAB_BYTE) {
-                    psi_vm_text_next_cluster(text, len, i, &next_i, &cluster_width);
-                    ok = psi_vm_text_wrap_flush_word(&wrap);
-                    /* Accumulate the actual whitespace width so runs of
-                     * spaces/tabs are preserved rather than collapsed to one. */
-                    wrap.pending_space = 1;
-                    wrap.pending_space_width += cluster_width > 0 ? cluster_width : 1;
-                } else {
-                    psi_vm_text_next_cluster(text, len, i, &next_i, &cluster_width);
-                    ok = psi_vm_text_builder_append(&wrap.word, text + i, next_i - i);
-                    wrap.word_width += cluster_width;
-                }
-            }
-            i = next_i;
-        }
-        if (ok) {
-            ok = psi_vm_text_wrap_flush_word(&wrap);
-        }
-    }
-    if (ok && (wrap.line.len > 0u || wrap.line_count == 0)) {
-        ok = psi_vm_text_wrap_push_line(&wrap, 1);
-    }
-
-    psi_vm_text_wrap_context_free(&wrap);
-    if (!ok) {
-        return luaL_error(L, "out of memory");
-    }
+    int table_idx = lua_gettop(L);
+    psi_gs_vt_wrap_ansi((gs_u64)(uintptr_t)L, (gs_i32)table_idx, psi_sl_from_buf(text, len),
+        (gs_i64)width, preserve_ws ? 1u : 0u);
     return 1;
 }
 
 static int lfn_session_message_count(lua_State *L) {
     struct psi_host_context *host = PSI_VM_HOST(L);
     struct psi_session *s = host ? host->session : NULL;
-    lua_pushinteger(L, s ? (lua_Integer)s->count : 0);
+    lua_pushinteger(L, s ? (lua_Integer)psi_gs_session_count() : 0);
     return 1;
 }
 
@@ -2632,19 +1054,6 @@ static int lfn_read_file_slice(lua_State *L) {
     long offset = (long)luaL_optinteger(L, 2, 0);
     long limit = (long)luaL_optinteger(L, 3, 2000);
     long max_bytes = (long)luaL_optinteger(L, 4, PSI_VM_READ_FILE_MAX_BYTES);
-    FILE *f;
-    char *buffer;
-    size_t cap;
-    size_t len;
-    long line;
-    long total_lines;
-    unsigned char read_buffer[8192];
-    size_t read_count;
-    int saw_any;
-    int last_was_nl;
-    int truncated;
-    size_t next_cap;
-    char *next;
 
     if (offset < 0)
         offset = 0;
@@ -2653,129 +1062,62 @@ static int lfn_read_file_slice(lua_State *L) {
     if (max_bytes <= 0 || max_bytes > PSI_VM_FILE_WRITE_MAX_BYTES) {
         max_bytes = PSI_VM_READ_FILE_MAX_BYTES;
     }
-
     if (!psi_vm_file_is_regular(path)) {
         lua_pushnil(L);
         return 1;
     }
-    f = fopen(path, "rb");
+    FILE *f = fopen(path, "rb");
     if (!f) {
         lua_pushnil(L);
         return 1;
     }
-    cap = 4096u;
-    buffer = (char *)malloc(cap);
-    if (!buffer) {
-        fclose(f);
-        return luaL_error(L, "out of memory");
-    }
 
-    len = 0u;
-    line = 0;
-    total_lines = 0;
-    saw_any = 0;
-    last_was_nl = 0;
-    truncated = 0;
+    psi_gs_slice_begin((gs_i64)offset, (gs_i64)limit, (gs_i64)max_bytes);
+    unsigned char read_buffer[8192];
+    size_t read_count = 0u;
     while ((read_count = fread(read_buffer, 1u, sizeof(read_buffer), f)) > 0u) {
-        size_t pos;
-
-        saw_any = 1;
-        pos = 0u;
-        /* Walk the block newline-to-newline: memchr finds each line
-         * end and the whole span is copied at once when the current
-         * line falls inside the requested window. */
-        while (pos < read_count) {
-            const unsigned char *nl;
-            size_t span;
-            int has_nl;
-
-            nl = (const unsigned char *)memchr(read_buffer + pos, '\n', read_count - pos);
-            has_nl = nl != NULL;
-            span = has_nl ? (size_t)(nl - (read_buffer + pos)) + 1u : read_count - pos;
-            /* line - offset instead of offset + limit: offset/limit are
-             * caller-controlled longs and their sum can overflow. The
-             * left clause guarantees line >= offset before subtracting. */
-            if (line >= offset && line - offset < limit && !truncated) {
-                size_t want = span;
-
-                if ((long)len >= max_bytes) {
-                    truncated = 1;
-                    want = 0u;
-                } else if (want > (size_t)max_bytes - len) {
-                    truncated = 1;
-                    want = (size_t)max_bytes - len;
-                }
-                if (want > 0u) {
-                    if (len + want + 1u > cap) {
-                        next_cap = cap;
-                        while (len + want + 1u > next_cap)
-                            next_cap *= 2u;
-                        if ((long)next_cap > max_bytes + 1l)
-                            next_cap = (size_t)max_bytes + 1u;
-                        /* malloc+memcpy, not realloc: Infer cannot prove
-                         * the failed-realloc free safe; geometric growth
-                         * amortizes the copy. */
-                        next = (char *)malloc(next_cap);
-                        if (!next) {
-                            free(buffer);
-                            fclose(f);
-                            return luaL_error(L, "out of memory");
-                        }
-                        memcpy(next, buffer, len);
-                        free(buffer);
-                        buffer = next;
-                        cap = next_cap;
-                    }
-                    memcpy(buffer + len, read_buffer + pos, want);
-                    len += want;
-                }
-            }
-            pos += span;
-            if (has_nl) {
-                total_lines++;
-                line++;
-            }
-        }
-        last_was_nl = read_buffer[read_count - 1u] == '\n';
-        if (read_count < sizeof(read_buffer))
+        psi_gs_slice_feed(psi_sl_from_buf((const char *)read_buffer, read_count));
+        if (read_count < sizeof(read_buffer)) {
             break;
+        }
     }
     if (ferror(f)) {
-        free(buffer);
         fclose(f);
         lua_pushnil(L);
         return 1;
     }
     fclose(f);
-    if (saw_any && !last_was_nl)
-        total_lines++;
-    while (len > 0u && buffer[len - 1u] == '\n')
+    psi_gs_slice_finish();
+
+    __typeof__(psi_gs_slice_state()) st = psi_gs_slice_state();
+    gs_i64 blen = 0;
+    const uint8_t *bytes = psi_gs_slice_bytes(&blen);
+    size_t len = (bytes != NULL && blen > 0) ? (size_t)blen : 0u;
+    while (len > 0u && bytes[len - 1u] == '\n') {
         len--;
-    buffer[len] = '\0';
+    }
 
     lua_newtable(L);
-    lua_pushlstring(L, buffer, len);
+    lua_pushlstring(L, bytes != NULL ? (const char *)bytes : "", len);
     lua_setfield(L, -2, "text");
-    lua_pushinteger(L, total_lines);
+    lua_pushinteger(L, (lua_Integer)st.total_lines_g);
     lua_setfield(L, -2, "total_lines");
-    lua_pushinteger(L, offset);
+    lua_pushinteger(L, (lua_Integer)offset);
     lua_setfield(L, -2, "offset");
-    lua_pushinteger(L, limit);
+    lua_pushinteger(L, (lua_Integer)limit);
     lua_setfield(L, -2, "limit");
-    /* Overflow-free form of "offset + limit < total_lines". */
-    if (offset < total_lines && limit < total_lines - offset) {
-        lua_pushinteger(L, offset + limit);
+    if (offset < st.total_lines_g && limit < st.total_lines_g - offset) {
+        lua_pushinteger(L, (lua_Integer)(offset + limit));
         lua_setfield(L, -2, "next_offset");
         lua_pushboolean(L, 1);
     } else {
         lua_pushnil(L);
         lua_setfield(L, -2, "next_offset");
-        lua_pushboolean(L, truncated ? 1 : 0);
+        lua_pushboolean(L, st.truncated_by_bytes_g ? 1 : 0);
     }
     lua_setfield(L, -2, "truncated");
-    lua_pushboolean(L, truncated ? 1 : 0);
+    lua_pushboolean(L, st.truncated_by_bytes_g ? 1 : 0);
     lua_setfield(L, -2, "truncated_bytes");
-    free(buffer);
     return 1;
 }
 
@@ -3797,67 +2139,54 @@ static int lfn_session_append(lua_State *L) {
 }
 
 static int lfn_json_encode(lua_State *L) {
-    cJSON *value;
-    char *encoded;
-
     if (lua_gettop(L) < 1 || lua_isnil(L, 1)) {
-        lua_pushstring(L, "null");
+        lua_pushlstring(L, "null", 4u);
         return 1;
     }
-    value = psi_vm_lua_value_to_json(L, 1, PSI_VM_JSON_DEPTH_MAX);
-    if (value == NULL) {
+    if (!psi_gs_json_encode((gs_u64)(uintptr_t)L, 1)) {
         return luaL_error(L, "failed to encode value as JSON (cyclic or too deeply nested)");
     }
-    encoded = cJSON_PrintUnformatted(value);
-    cJSON_Delete(value);
-    if (encoded == NULL) {
-        return luaL_error(L, "failed to serialize JSON");
-    }
-    lua_pushstring(L, encoded);
-    free(encoded);
+    gs_i64 len = 0;
+    const uint8_t *out = psi_gs_json_encoded_bytes(&len);
+    lua_pushlstring(L, out != NULL ? (const char *)out : "null", len > 0 ? (size_t)len : 0u);
     return 1;
 }
 
 static int lfn_json_decode(lua_State *L) {
-    const char *text = luaL_checkstring(L, 1);
-    cJSON *value;
-
-    if (text[0] == '\0') {
+    size_t len = 0u;
+    const char *text = luaL_checklstring(L, 1, &len);
+    if (len == 0u) {
         lua_pushnil(L);
         return 1;
     }
-    value = cJSON_Parse(text);
-    if (value == NULL) {
+    int preserve = lua_toboolean(L, 2);
+    if (!psi_gs_json_decode((gs_u64)(uintptr_t)L, psi_sl_from_buf(text, len), preserve ? 1u : 0u)) {
         return luaL_error(L, "invalid JSON");
     }
-    psi_vm_push_json_value(L, value, lua_toboolean(L, 2));
-    cJSON_Delete(value);
     return 1;
 }
 
-/* Project session listing metadata without materializing the JSON payload in Lua. */
 static int lfn_json_session_index(lua_State *L) {
-    const char *text = luaL_checkstring(L, 1);
-    cJSON *value = cJSON_Parse(text);
-    const cJSON *item;
-    const char *type = NULL;
-    const char *timestamp = NULL;
-
-    if (!cJSON_IsObject(value)) {
-        cJSON_Delete(value);
+    size_t len = 0u;
+    const char *text = luaL_checklstring(L, 1, &len);
+    if (!psi_gs_json_session_index(psi_sl_from_buf(text, len))) {
         return 0;
     }
-    for (item = value->child; item != NULL; item = item->next) {
-        if (item->string != NULL && strcmp(item->string, "type") == 0) {
-            type = cJSON_IsString(item) ? item->valuestring : NULL;
-        } else if (item->string != NULL && strcmp(item->string, "timestamp") == 0) {
-            timestamp = cJSON_IsString(item) ? item->valuestring : NULL;
-        }
-    }
     lua_pushboolean(L, 1);
-    lua_pushstring(L, type);
-    lua_pushstring(L, timestamp);
-    cJSON_Delete(value);
+    if (psi_gs_json_idx_has_type()) {
+        gs_i64 tlen = 0;
+        const uint8_t *tp = psi_gs_json_idx_type(&tlen);
+        lua_pushlstring(L, tp != NULL ? (const char *)tp : "", tlen > 0 ? (size_t)tlen : 0u);
+    } else {
+        lua_pushnil(L);
+    }
+    if (psi_gs_json_idx_has_ts()) {
+        gs_i64 slen = 0;
+        const uint8_t *sp = psi_gs_json_idx_ts(&slen);
+        lua_pushlstring(L, sp != NULL ? (const char *)sp : "", slen > 0 ? (size_t)slen : 0u);
+    } else {
+        lua_pushnil(L);
+    }
     return 3;
 }
 
@@ -3867,15 +2196,11 @@ static int psi_vm_session_set(lua_State *L, psi_session_set_fn fn) {
     struct psi_host_context *host = PSI_VM_HOST(L);
     struct psi_session *s = host ? host->session : NULL;
     const char *val = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : NULL;
-    int status;
-
     if (!s) {
         lua_pushboolean(L, 0);
         return 1;
     }
-    status = fn(s, val);
-    if (status == PSI_STATUS_OK)
-        psi_vm_session_mark_retained(s);
+    int status = fn(s, val);
     lua_pushboolean(L, status == PSI_STATUS_OK ? 1 : 0);
     return 1;
 }
@@ -3890,31 +2215,40 @@ static int lfn_session_set_parent_id(lua_State *L) {
     return psi_vm_session_set(L, psi_session_set_parent_id);
 }
 
-static int psi_vm_session_get_string(lua_State *L, size_t offset) {
+static int lfn_session_path(lua_State *L) {
     struct psi_host_context *host = PSI_VM_HOST(L);
-    struct psi_session *s = host ? host->session : NULL;
-    const char *val;
-    if (!s) {
+    if (!host || !host->session || !psi_gs_session_has_path()) {
         lua_pushnil(L);
         return 1;
     }
-    val = *(const char **)((const char *)s + offset);
-    if (!val) {
-        lua_pushnil(L);
-        return 1;
-    }
-    lua_pushstring(L, val);
+    gs_i64 len = 0;
+    const uint8_t *p = psi_gs_session_path(&len);
+    lua_pushlstring(L, p != NULL ? (const char *)p : "", len > 0 ? (size_t)len : 0u);
     return 1;
 }
 
-static int lfn_session_path(lua_State *L) {
-    return psi_vm_session_get_string(L, offsetof(struct psi_session, path));
-}
 static int lfn_session_parent_id(lua_State *L) {
-    return psi_vm_session_get_string(L, offsetof(struct psi_session, parent_id));
+    struct psi_host_context *host = PSI_VM_HOST(L);
+    if (!host || !host->session || !psi_gs_session_has_parent_id()) {
+        lua_pushnil(L);
+        return 1;
+    }
+    gs_i64 len = 0;
+    const uint8_t *p = psi_gs_session_parent_id(&len);
+    lua_pushlstring(L, p != NULL ? (const char *)p : "", len > 0 ? (size_t)len : 0u);
+    return 1;
 }
+
 static int lfn_session_id(lua_State *L) {
-    return psi_vm_session_get_string(L, offsetof(struct psi_session, id));
+    struct psi_host_context *host = PSI_VM_HOST(L);
+    if (!host || !host->session || !psi_gs_session_has_id()) {
+        lua_pushnil(L);
+        return 1;
+    }
+    gs_i64 len = 0;
+    const uint8_t *p = psi_gs_session_id(&len);
+    lua_pushlstring(L, p != NULL ? (const char *)p : "", len > 0 ? (size_t)len : 0u);
+    return 1;
 }
 
 static int psi_lua_collect_headers(lua_State *L, int idx, char ***out, size_t *out_count) {
@@ -4185,43 +2519,32 @@ static int lfn_set_usage(lua_State *L) {
     return 0;
 }
 
-/* Inflate an embedded entry into a caller-provided buffer. Returns
- * PSI_STATUS_OK on success (buffer filled with entry->raw_len bytes).
- * The caller owns the buffer; on error the buffer contents are
- * undefined but no allocation is retained. */
-static int psi_vm_embedded_inflate(
-    const struct psi_embedded_data *e, unsigned char *out, size_t out_len) {
-    uLongf dst_len = (uLongf)out_len;
-    int rc;
-    if (e == NULL || e->src == NULL || out == NULL)
-        return PSI_STATUS_ERROR;
-    rc = uncompress(out, &dst_len, e->src, (uLong)e->len);
-    if (rc != Z_OK || dst_len != (uLongf)e->raw_len) {
-        fprintf(stderr, "psi: inflate failed for %s (zlib %d, %lu/%lu)\n", e->name, rc,
-            (unsigned long)dst_len, (unsigned long)e->raw_len);
-        return PSI_STATUS_ERROR;
+static const struct psi_embedded_data *psi_vm_bsearch_embedded(
+    const struct psi_embedded_data *table, size_t count, const char *name) {
+    size_t lo = 0u;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2u;
+        int cmp = strcmp(table[mid].name, name);
+        if (cmp == 0) {
+            return &table[mid];
+        }
+        if (cmp < 0) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
     }
-    return PSI_STATUS_OK;
+    return NULL;
 }
 
-static int psi_vm_lookup_embedded(lua_State *L, const struct psi_embedded_data *table) {
+static int psi_vm_lookup_embedded(
+    lua_State *L, const struct psi_embedded_data *table, size_t count) {
     const char *name = luaL_checkstring(L, 1);
-    const struct psi_embedded_data *e;
-    for (e = table; e->name != NULL; e++) {
-        if (strcmp(e->name, name) == 0) {
-            unsigned char *buf = (unsigned char *)malloc(e->raw_len + 1u);
-            if (buf == NULL)
-                return luaL_error(L, "out of memory");
-            if (psi_vm_embedded_inflate(e, buf, e->raw_len) != PSI_STATUS_OK) {
-                free(buf);
-                lua_pushnil(L);
-                return 1;
-            }
-            buf[e->raw_len] = 0;
-            lua_pushlstring(L, (const char *)buf, e->raw_len);
-            free(buf);
-            return 1;
-        }
+    const struct psi_embedded_data *e = psi_vm_bsearch_embedded(table, count, name);
+    if (e != NULL && e->data != NULL) {
+        lua_pushlstring(L, (const char *)e->data, e->len);
+        return 1;
     }
     lua_pushnil(L);
     return 1;
@@ -4239,7 +2562,7 @@ static int psi_vm_list_embedded_names(lua_State *L, const struct psi_embedded_da
 }
 
 static int lfn_embedded_doc(lua_State *L) {
-    return psi_vm_lookup_embedded(L, psi_embedded_docs_table);
+    return psi_vm_lookup_embedded(L, psi_embedded_docs_table, psi_embedded_docs_count);
 }
 
 static int lfn_embedded_doc_names(lua_State *L) {
@@ -4247,7 +2570,7 @@ static int lfn_embedded_doc_names(lua_State *L) {
 }
 
 static int lfn_embedded_source(lua_State *L) {
-    return psi_vm_lookup_embedded(L, psi_embedded_lua_table);
+    return psi_vm_lookup_embedded(L, psi_embedded_lua_table, psi_embedded_lua_count);
 }
 
 static int lfn_embedded_source_names(lua_State *L) {
@@ -4265,78 +2588,71 @@ static int lfn_session_clear(lua_State *L) {
     return 1;
 }
 
-static int lfn_session_messages(lua_State *L) {
+static int psi_vm_push_session_range(lua_State *L, gs_i64 start_idx) {
     struct psi_host_context *host = PSI_VM_HOST(L);
     struct psi_session *s = host ? host->session : NULL;
-    size_t i;
-
     lua_newtable(L);
     psi_vm_mark_array(L);
-    if (!s)
+    if (!s) {
         return 1;
-    for (i = 0; i < s->count; i++) {
+    }
+    gs_i64 n = psi_gs_session_count();
+    if (start_idx < 0) {
+        start_idx = 0;
+    }
+    lua_Integer out_i = 1;
+    for (gs_i64 i = start_idx; i < n; i++) {
         lua_newtable(L);
-        lua_pushstring(L, psi_message_role_name(s->messages[i].role));
+        gs_i64 rlen = 0;
+        const uint8_t *rname = psi_gs_session_role_name(psi_gs_session_entry_role(i), &rlen);
+        lua_pushlstring(
+            L, rname != NULL ? (const char *)rname : "unknown", rlen > 0 ? (size_t)rlen : 0u);
         lua_setfield(L, -2, "role");
-        lua_pushstring(L, s->messages[i].text ? s->messages[i].text : "");
+
+        if (psi_gs_session_entry_has_text(i)) {
+            gs_i64 tlen = 0;
+            const uint8_t *txt = psi_gs_session_entry_text(i, &tlen);
+            lua_pushlstring(L, txt != NULL ? (const char *)txt : "", tlen > 0 ? (size_t)tlen : 0u);
+        } else {
+            lua_pushliteral(L, "");
+        }
         lua_setfield(L, -2, "text");
-        if (s->messages[i].data_json) {
-            lua_pushstring(L, s->messages[i].data_json);
+
+        if (psi_gs_session_entry_has_data(i)) {
+            gs_i64 dlen = 0;
+            const uint8_t *dat = psi_gs_session_entry_data(i, &dlen);
+            lua_pushlstring(L, dat != NULL ? (const char *)dat : "", dlen > 0 ? (size_t)dlen : 0u);
             lua_setfield(L, -2, "data");
         }
-        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+        lua_rawseti(L, -2, out_i++);
     }
     return 1;
 }
 
+static int lfn_session_messages(lua_State *L) {
+    return psi_vm_push_session_range(L, 0);
+}
+
 static int lfn_session_messages_from(lua_State *L) {
-    struct psi_host_context *host = PSI_VM_HOST(L);
-    struct psi_session *s = host ? host->session : NULL;
     lua_Integer start_arg = luaL_optinteger(L, 1, 1);
-    size_t start;
-    size_t i;
-    int out_index;
-
-    lua_newtable(L);
-    psi_vm_mark_array(L);
-    if (!s)
-        return 1;
-    if (start_arg < 1)
+    if (start_arg < 1) {
         start_arg = 1;
-    start = (size_t)(start_arg - 1);
-    if (start >= s->count)
-        return 1;
-
-    out_index = 1;
-    for (i = start; i < s->count; i++) {
-        lua_newtable(L);
-        lua_pushstring(L, psi_message_role_name(s->messages[i].role));
-        lua_setfield(L, -2, "role");
-        lua_pushstring(L, s->messages[i].text ? s->messages[i].text : "");
-        lua_setfield(L, -2, "text");
-        if (s->messages[i].data_json) {
-            lua_pushstring(L, s->messages[i].data_json);
-            lua_setfield(L, -2, "data");
-        }
-        lua_rawseti(L, -2, out_index++);
     }
-    return 1;
+    return psi_vm_push_session_range(L, (gs_i64)(start_arg - 1));
 }
 
 static int lfn_session_token_estimate_from(lua_State *L) {
     struct psi_host_context *host = PSI_VM_HOST(L);
     const struct psi_session *s = host ? host->session : NULL;
     lua_Integer start_arg = luaL_optinteger(L, 1, 1);
-    size_t start;
-
     if (!s) {
         lua_pushinteger(L, 0);
         return 1;
     }
-    if (start_arg < 1)
+    if (start_arg < 1) {
         start_arg = 1;
-    start = (size_t)start_arg;
-    lua_pushinteger(L, (lua_Integer)psi_session_token_estimate_from(s, start));
+    }
+    lua_pushinteger(L, (lua_Integer)psi_session_token_estimate_from(s, (size_t)start_arg));
     return 1;
 }
 
@@ -4344,25 +2660,19 @@ static int lfn_session_keep_recent_by_tokens(lua_State *L) {
     struct psi_host_context *host = PSI_VM_HOST(L);
     const struct psi_session *s = host ? host->session : NULL;
     lua_Integer target_arg = luaL_optinteger(L, 1, 0);
-    size_t target;
-
     if (!s) {
         lua_pushinteger(L, 0);
         return 1;
     }
-    target = target_arg < 0 ? 0u : (size_t)target_arg;
+    size_t target = target_arg < 0 ? 0u : (size_t)target_arg;
     lua_pushinteger(L, (lua_Integer)psi_session_keep_recent_by_tokens(s, target));
     return 1;
 }
 
 static int lfn_runtime_info(lua_State *L) {
-    struct psi_host_context *host;
-    char *date;
-    char *cwd;
-
-    host = PSI_VM_HOST(L);
-    date = psi_vm_current_date();
-    cwd = psi_vm_current_cwd();
+    struct psi_host_context *host = PSI_VM_HOST(L);
+    char *date = psi_vm_current_date();
+    char *cwd = psi_vm_current_cwd();
     if (!date || !cwd) {
         free(date);
         free(cwd);
@@ -4370,7 +2680,6 @@ static int lfn_runtime_info(lua_State *L) {
     }
 
     lua_newtable(L);
-
     lua_pushstring(L, PSI_VERSION);
     lua_setfield(L, -2, "version");
     lua_pushstring(L, PSI_GIT_COMMIT);
@@ -4385,7 +2694,6 @@ static int lfn_runtime_info(lua_State *L) {
 
     lua_pushstring(L, date);
     lua_setfield(L, -2, "current-date");
-
     lua_pushstring(L, cwd);
     lua_setfield(L, -2, "current-working-directory");
 
@@ -4399,15 +2707,15 @@ static int lfn_runtime_info(lua_State *L) {
     lua_setfield(L, -2, "repl-editline");
     lua_pushboolean(L, PSI_ENABLE_TUI ? 1 : 0);
     lua_setfield(L, -2, "tui");
+    lua_pushboolean(L, 1);
+    lua_setfield(L, -2, "ghostty-vt");
 
     {
         struct psi_session *s = host ? host->session : NULL;
-        lua_pushinteger(L, s ? (lua_Integer)s->count : 0);
+        lua_pushinteger(L, s ? (lua_Integer)psi_gs_session_count() : 0);
         lua_setfield(L, -2, "session-message-count");
     }
 
-    /* Iterate the live `psi` table so the primitives list can't
-     * drift from the actual registration. */
     lua_newtable(L);
     psi_vm_mark_array(L);
     {
@@ -4417,14 +2725,14 @@ static int lfn_runtime_info(lua_State *L) {
             lua_pushnil(L);
             while (lua_next(L, -2) != 0) {
                 if (lua_type(L, -2) == LUA_TSTRING && lua_type(L, -1) == LUA_TFUNCTION) {
-                    lua_pushvalue(L, -2); /* key copy */
-                    lua_rawseti(L, -5, next_idx); /* primitives[next_idx] = key */
+                    lua_pushvalue(L, -2);
+                    lua_rawseti(L, -5, next_idx);
                     next_idx++;
                 }
-                lua_pop(L, 1); /* value, keep key for next iter */
+                lua_pop(L, 1);
             }
         }
-        lua_pop(L, 1); /* psi global (or nil) */
+        lua_pop(L, 1);
     }
     lua_setfield(L, -2, "primitives");
 
@@ -4433,11 +2741,9 @@ static int lfn_runtime_info(lua_State *L) {
     return 1;
 }
 
-/* psi.readline(prompt) -> string or nil (nil on EOF / Ctrl-D). */
 static int lfn_readline(lua_State *L) {
     const char *prompt = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : "";
-#if PSI_ENABLE_REPL_EDITLINE
-    char *line = readline(prompt);
+    char *line = psi_repl_readline(prompt);
     if (line == NULL) {
         lua_pushnil(L);
         return 1;
@@ -4445,33 +2751,13 @@ static int lfn_readline(lua_State *L) {
     lua_pushstring(L, line);
     free(line);
     return 1;
-#else
-    char buffer[4096];
-    size_t len;
-    fputs(prompt, stdout);
-    fflush(stdout);
-    if (fgets(buffer, sizeof(buffer), stdin) == NULL) {
-        lua_pushnil(L);
-        return 1;
-    }
-    len = strlen(buffer);
-    while (len > 0u && (buffer[len - 1u] == '\n' || buffer[len - 1u] == '\r')) {
-        buffer[--len] = '\0';
-    }
-    lua_pushstring(L, buffer);
-    return 1;
-#endif
 }
 
-/* psi.add_history(line) -- libedit history append. */
 static int lfn_add_history(lua_State *L) {
-#if PSI_ENABLE_REPL_EDITLINE
     const char *line = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : NULL;
-    if (line != NULL && line[0] != '\0')
-        add_history(line);
-#else
-    PSI_UNUSED(L);
-#endif
+    if (line != NULL && line[0] != '\0') {
+        psi_repl_add_history(line);
+    }
     return 0;
 }
 
@@ -4500,31 +2786,8 @@ static int lfn_tui_size(lua_State *L) {
 }
 
 static size_t psi_vm_tui_scan_paste_chunk(size_t start) {
-    size_t cursor = start;
-
-    while (cursor < psi_vm_tui_input_len) {
-        unsigned char b = psi_vm_tui_input_buf[cursor];
-        if ((b >= 0x20u && b <= 0x7eu) || b == '\r' || b == '\n' || b == '\t') {
-            cursor++;
-        } else if (b >= (unsigned char)PSI_VM_TUI_UTF8_LEAD_TWO_MIN) {
-            size_t tail = psi_vm_tui_utf8_tail_len((unsigned int)b);
-            size_t k;
-
-            if (tail == 0u || cursor + 1u + tail > psi_vm_tui_input_len) {
-                break;
-            }
-            for (k = 1u; k <= tail; k++) {
-                if ((((unsigned int)psi_vm_tui_input_buf[cursor + k]) &
-                        PSI_VM_TUI_UTF8_CONTINUATION_MASK) != PSI_VM_TUI_UTF8_CONTINUATION_TAG) {
-                    return cursor;
-                }
-            }
-            cursor += 1u + tail;
-        } else {
-            break;
-        }
-    }
-    return cursor;
+    return (size_t)psi_gs_tui_scan_paste_chunk(
+        psi_sl_from_buf((const char *)psi_vm_tui_input_buf, psi_vm_tui_input_len), (gs_i64)start);
 }
 
 static int lfn_tui_poll_key(lua_State *L) {
@@ -4613,181 +2876,51 @@ static int lfn_tui_draw_line(lua_State *L) {
 }
 
 static int lfn_tui_render_frame(lua_State *L) {
-    const char *frame = lua_type(L, 1) == LUA_TSTRING ? lua_tostring(L, 1) : "";
+    size_t flen = 0u;
+    const char *frame = lua_type(L, 1) == LUA_TSTRING ? lua_tolstring(L, 1, &flen) : "";
     lua_Integer row = luaL_optinteger(L, 2, PSI_VM_TUI_FIRST_TERMINAL_CELL);
     lua_Integer col = luaL_optinteger(L, 3, PSI_VM_TUI_FIRST_TERMINAL_CELL);
     int visible = lua_toboolean(L, 4);
 
     psi_vm_require_tui(L);
-    if (row < PSI_VM_TUI_FIRST_TERMINAL_CELL) {
-        row = PSI_VM_TUI_FIRST_TERMINAL_CELL;
+    gs_i64 out_len = 0;
+    const uint8_t *out = psi_gs_tui_format_render_frame(
+        psi_sl_from_buf(frame, flen), (gs_i64)row, (gs_i64)col, visible ? 1u : 0u, &out_len);
+    if (out != NULL && out_len > 0) {
+        psi_tui_write_terminal((const char *)out, (size_t)out_len);
     }
-    if (col < PSI_VM_TUI_FIRST_TERMINAL_CELL) {
-        col = PSI_VM_TUI_FIRST_TERMINAL_CELL;
-    }
-    if (visible) {
-        psi_vm_tui_printf("%s%s%s%s\033[%ld;%ldH%s%s", PSI_VM_TUI_SYNC_BEGIN,
-            PSI_VM_TUI_CURSOR_HIDE, frame, PSI_VM_TUI_RESET_STYLE, (long)row, (long)col,
-            PSI_VM_TUI_CURSOR_SHOW, PSI_VM_TUI_SYNC_END);
-    } else {
-        psi_vm_tui_printf("%s%s%s%s%s", PSI_VM_TUI_SYNC_BEGIN, PSI_VM_TUI_CURSOR_HIDE, frame,
-            PSI_VM_TUI_RESET_STYLE, PSI_VM_TUI_SYNC_END);
-    }
-    psi_vm_tui_frame_active = 0;
     return 0;
 }
 
 static int lfn_tui_render_lines(lua_State *L) {
-    char **next_lines = NULL;
-    char **prev_lines = NULL;
-    unsigned char *changed = NULL;
-    size_t line_count;
-    size_t i;
-    lua_Integer cursor_row_arg;
-    lua_Integer cursor_col_arg;
-    lua_Integer top_arg;
-    long top;
-    long cursor_row;
-    long cursor_col;
-    long physical_cursor_row;
-    int cursor_visible;
-    int force_full;
-    int full_redraw;
-    int any_output;
-    int cursor_changed;
-    int reuse;
-    int lines_changed;
-
     psi_vm_require_tui(L);
     luaL_checktype(L, 1, LUA_TTABLE);
-    line_count = (size_t)lua_rawlen(L, 1);
+    size_t line_count = (size_t)lua_rawlen(L, 1);
+    lua_Integer cursor_row = luaL_optinteger(L, 2, PSI_VM_TUI_FIRST_TERMINAL_CELL);
+    lua_Integer cursor_col = luaL_optinteger(L, 3, PSI_VM_TUI_FIRST_TERMINAL_CELL);
+    int cursor_visible = lua_toboolean(L, 4);
+    int force_full = lua_toboolean(L, 5);
+    lua_Integer top = luaL_optinteger(L, 6, PSI_VM_TUI_FIRST_TERMINAL_CELL);
+
+    psi_gs_tui_render_lines_begin();
     if (line_count == 0u) {
-        line_count = 1u;
-    }
-
-    cursor_row_arg = luaL_optinteger(L, 2, PSI_VM_TUI_FIRST_TERMINAL_CELL);
-    cursor_col_arg = luaL_optinteger(L, 3, PSI_VM_TUI_FIRST_TERMINAL_CELL);
-    cursor_visible = lua_toboolean(L, 4);
-    force_full = lua_toboolean(L, 5);
-    top_arg = luaL_optinteger(L, 6, PSI_VM_TUI_FIRST_TERMINAL_CELL);
-    cursor_row = cursor_row_arg < PSI_VM_TUI_FIRST_TERMINAL_CELL ? PSI_VM_TUI_FIRST_TERMINAL_CELL :
-                                                                   (long)cursor_row_arg;
-    cursor_col = cursor_col_arg < PSI_VM_TUI_FIRST_TERMINAL_CELL ? PSI_VM_TUI_FIRST_TERMINAL_CELL :
-                                                                   (long)cursor_col_arg;
-    top = top_arg < PSI_VM_TUI_FIRST_TERMINAL_CELL ? PSI_VM_TUI_FIRST_TERMINAL_CELL : (long)top_arg;
-    if (cursor_row > (long)line_count) {
-        cursor_row = (long)line_count;
-    }
-    /* Lua frames are 1-based and local to the viewport; terminals are physical rows. */
-    physical_cursor_row = top + cursor_row - PSI_VM_TUI_FIRST_TERMINAL_CELL;
-
-    /* Same-height frames compare lines in place: only changed lines are
-     * re-duplicated, and the compare doubles as the draw mask. */
-    /* Local snapshot lets the static analyzers prove the reuse path
-     * dereferences non-NULL. */
-    prev_lines = psi_vm_tui_previous_lines;
-    reuse = prev_lines != NULL && psi_vm_tui_previous_line_count == line_count;
-    lines_changed = 0;
-    if (reuse) {
-        changed = (unsigned char *)calloc(line_count, sizeof(unsigned char));
-        if (changed == NULL) {
-            return luaL_error(L, "out of memory");
-        }
-        for (i = 0u; i < line_count; i++) {
-            const char *line;
+        psi_gs_tui_render_lines_push(psi_sl_from_buf("", 0u));
+    } else {
+        for (size_t i = 0u; i < line_count; i++) {
             lua_rawgeti(L, 1, (lua_Integer)i + 1);
-            line = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
-            if (line == NULL) {
-                line = "";
-            }
-            if (strcmp(prev_lines[i], line) != 0) {
-                char *copy = psi_strdup(line);
-                if (copy == NULL) {
-                    free(changed);
-                    return luaL_error(L, "out of memory");
-                }
-                free(prev_lines[i]);
-                prev_lines[i] = copy;
-                changed[i] = 1u;
-                lines_changed = 1;
-            }
+            size_t llen = 0u;
+            const char *line = lua_type(L, -1) == LUA_TSTRING ? lua_tolstring(L, -1, &llen) : "";
+            psi_gs_tui_render_lines_push(psi_sl_from_buf(line != NULL ? line : "", llen));
             lua_pop(L, 1);
         }
-    } else {
-        next_lines = (char **)calloc(line_count, sizeof(char *));
-        if (next_lines == NULL) {
-            return luaL_error(L, "out of memory");
-        }
-        for (i = 0u; i < line_count; i++) {
-            const char *line;
-            lua_rawgeti(L, 1, (lua_Integer)i + 1);
-            line = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
-            next_lines[i] = psi_strdup(line != NULL ? line : "");
-            lua_pop(L, 1);
-            if (next_lines[i] == NULL) {
-                size_t j;
-                for (j = 0u; j < i; j++) {
-                    free(next_lines[j]);
-                }
-                free(next_lines);
-                return luaL_error(L, "out of memory");
-            }
-        }
-        lines_changed = 1;
     }
 
-    /* A moved viewport invalidates every cached physical row, even if line text matches. */
-    full_redraw = force_full || !reuse || psi_vm_tui_previous_top != top;
-    cursor_changed = psi_vm_tui_previous_cursor_row != cursor_row ||
-        psi_vm_tui_previous_cursor_col != cursor_col ||
-        psi_vm_tui_previous_cursor_visible != cursor_visible;
-    any_output = full_redraw || cursor_changed || lines_changed;
-
-    if (any_output) {
-        psi_vm_tui_write(PSI_VM_TUI_SYNC_BEGIN);
-        psi_vm_tui_write(PSI_VM_TUI_CURSOR_HIDE);
-        if (full_redraw && prev_lines != NULL &&
-            (psi_vm_tui_previous_top != top || psi_vm_tui_previous_line_count != line_count)) {
-            /* Clear rows that belonged to the previous viewport before drawing the new one. */
-            for (i = 0u; i < psi_vm_tui_previous_line_count; i++) {
-                psi_vm_tui_printf("\033[%ld;%dH%s", psi_vm_tui_previous_top + (long)i,
-                    PSI_VM_TUI_FIRST_TERMINAL_CELL, PSI_VM_TUI_CLEAR_LINE);
-            }
-        }
-        if (full_redraw) {
-            for (i = 0u; i < line_count; i++) {
-                psi_vm_tui_draw_frame_line(top + (long)i, reuse ? prev_lines[i] : next_lines[i]);
-            }
-        } else {
-            /* !full_redraw implies reuse: draw exactly the lines the compare
-             * pass marked changed. */
-            for (i = 0u; i < line_count; i++) {
-                if (changed[i]) {
-                    psi_vm_tui_draw_frame_line(top + (long)i, prev_lines[i]);
-                }
-            }
-        }
-        if (cursor_visible) {
-            psi_vm_tui_printf(
-                "\033[%ld;%ldH%s", physical_cursor_row, cursor_col, PSI_VM_TUI_CURSOR_SHOW);
-        } else {
-            psi_vm_tui_write(PSI_VM_TUI_CURSOR_HIDE);
-        }
-        psi_vm_tui_write(PSI_VM_TUI_SYNC_END);
+    gs_i64 out_len = 0;
+    const uint8_t *out = psi_gs_tui_render_lines_commit((gs_i64)cursor_row, (gs_i64)cursor_col,
+        cursor_visible ? 1u : 0u, force_full ? 1u : 0u, (gs_i64)top, &out_len);
+    if (out != NULL && out_len > 0) {
+        psi_tui_write_terminal((const char *)out, (size_t)out_len);
     }
-
-    if (reuse) {
-        free(changed);
-    } else {
-        psi_vm_tui_reset_render_cache();
-        psi_vm_tui_previous_lines = next_lines;
-        psi_vm_tui_previous_line_count = line_count;
-    }
-    psi_vm_tui_previous_top = top;
-    psi_vm_tui_previous_cursor_row = cursor_row;
-    psi_vm_tui_previous_cursor_col = cursor_col;
-    psi_vm_tui_previous_cursor_visible = cursor_visible;
-    psi_vm_tui_frame_active = 0;
     return 0;
 }
 
@@ -4797,26 +2930,21 @@ static int lfn_tui_set_cursor(lua_State *L) {
     int visible = lua_toboolean(L, 3);
 
     psi_vm_require_tui(L);
-    if (row < PSI_VM_TUI_FIRST_TERMINAL_CELL) {
-        row = PSI_VM_TUI_FIRST_TERMINAL_CELL;
+    gs_i64 out_len = 0;
+    const uint8_t *out =
+        psi_gs_tui_format_set_cursor((gs_i64)row, (gs_i64)col, visible ? 1u : 0u, &out_len);
+    if (out != NULL && out_len > 0) {
+        psi_tui_write_terminal((const char *)out, (size_t)out_len);
     }
-    if (col < PSI_VM_TUI_FIRST_TERMINAL_CELL) {
-        col = PSI_VM_TUI_FIRST_TERMINAL_CELL;
-    }
-    if (!visible && !psi_vm_tui_frame_active) {
-        psi_vm_tui_write(PSI_VM_TUI_SYNC_BEGIN);
-        psi_vm_tui_frame_active = 1;
-    }
-    psi_vm_tui_printf("%s\033[%ld;%ldH", visible ? PSI_VM_TUI_CURSOR_SHOW : PSI_VM_TUI_CURSOR_HIDE,
-        (long)row, (long)col);
     return 0;
 }
 
 static int lfn_tui_refresh(lua_State *L) {
     psi_vm_require_tui(L);
-    if (psi_vm_tui_frame_active) {
-        psi_vm_tui_write(PSI_VM_TUI_SYNC_END);
-        psi_vm_tui_frame_active = 0;
+    gs_i64 out_len = 0;
+    const uint8_t *out = psi_gs_tui_format_refresh(&out_len);
+    if (out != NULL && out_len > 0) {
+        psi_tui_write_terminal((const char *)out, (size_t)out_len);
     }
     return 0;
 }
@@ -4830,39 +2958,9 @@ static int lfn_tui_suspend(lua_State *L) {
 }
 
 static char *psi_vm_shell_quote_arg(const char *text) {
-    size_t extra;
-    size_t len;
-    size_t i;
-    size_t j;
-    char *out;
-
-    text = text != NULL ? text : "";
-    len = strlen(text);
-    extra = 2u;
-    for (i = 0u; i < len; i++) {
-        if (text[i] == '\'') {
-            extra += 3u;
-        }
-    }
-    out = (char *)malloc(len + extra + 1u);
-    if (out == NULL) {
-        return NULL;
-    }
-    j = 0u;
-    out[j++] = '\'';
-    for (i = 0u; i < len; i++) {
-        if (text[i] == '\'') {
-            out[j++] = '\'';
-            out[j++] = '\\';
-            out[j++] = '\'';
-            out[j++] = '\'';
-        } else {
-            out[j++] = text[i];
-        }
-    }
-    out[j++] = '\'';
-    out[j] = '\0';
-    return out;
+    gs_i64 qlen = 0;
+    const uint8_t *q = psi_gs_shell_quote(psi_sl_from_cstr(text), &qlen);
+    return psi_vm_dup_gs(q, qlen);
 }
 
 static int lfn_tui_external_editor(lua_State *L) {
@@ -5105,7 +3203,7 @@ static void psi_vm_register_psi(lua_State *L) {
     lua_pop(L, 1);
 
     lua_newtable(L); /* psi */
-    lua_pushlightuserdata(L, (void *)&psi_vm_json_null);
+    lua_pushlightuserdata(L, (void *)&psi_json_null_sentinel);
     lua_setfield(L, -2, "json_null");
 
     /* Sub-table for host-primitive docstrings: psi.__doc_host[name] = doc.
@@ -5193,6 +3291,8 @@ static void psi_vm_register_psi(lua_State *L) {
         "Return a table describing compiled-in capabilities (TUI, ANSI, COLOR, REPL_EDITLINE).");
     PSI_REG_DOC("cell_width", lfn_cell_width,
         "Return terminal display cell width for a Unicode codepoint.");
+    PSI_REG_DOC("vt_paste_is_safe", lfn_vt_paste_is_safe,
+        "Return true when paste data is safe per libghostty-vt paste validation.");
     PSI_REG_DOC("tui_text_strip_ansi", lfn_tui_text_strip_ansi,
         "Strip ANSI CSI/OSC terminal control sequences from text.");
     PSI_REG_DOC("tui_text_visible_width", lfn_tui_text_visible_width,
@@ -5312,32 +3412,24 @@ static int psi_vm_apply_package_path(lua_State *L, const char *boot_file) {
     return PSI_STATUS_OK;
 }
 
-/* Lua-callable searcher: resolves require("psi.X") against the
- * embedded table in psi_embedded_lua_table. Registered as the second
- * entry in package.searchers (after the preload lookup) so user
- * extensions on disk can still shadow the built-ins if the user sets
- * an explicit package.path via --boot. Entries are DEFLATE-compressed;
- * we inflate into a scratch buffer, hand it to luaL_loadbuffer (which
- * copies what it needs), then free. */
+/* Zero-copy Lua 5.5 bytecode ("B") searcher with O(log N) binary search. */
 static int psi_vm_embedded_searcher(lua_State *L) {
     const char *name = luaL_checkstring(L, 1);
-    const struct psi_embedded_data *e;
-    for (e = psi_embedded_lua_table; e->name != NULL; e++) {
-        if (strcmp(e->name, name) == 0) {
-            unsigned char *buf = (unsigned char *)malloc(e->raw_len);
-            int load_rc;
-            if (buf == NULL)
-                return luaL_error(L, "out of memory");
-            if (psi_vm_embedded_inflate(e, buf, e->raw_len) != PSI_STATUS_OK) {
-                free(buf);
-                return luaL_error(L, "inflate failed for %s", name);
-            }
-            load_rc = luaL_loadbuffer(L, (const char *)buf, e->raw_len, e->name);
-            free(buf);
-            if (load_rc != LUA_OK)
-                return lua_error(L);
-            return 1;
+    const struct psi_embedded_data *bc = psi_vm_bsearch_embedded(
+        psi_embedded_lua_bytecode_table, psi_embedded_lua_bytecode_count, name);
+    if (bc != NULL && bc->data != NULL) {
+        if (luaL_loadbufferx(L, (const char *)bc->data, bc->len, bc->name, "B") != LUA_OK) {
+            return lua_error(L);
         }
+        return 1;
+    }
+    const struct psi_embedded_data *src =
+        psi_vm_bsearch_embedded(psi_embedded_lua_table, psi_embedded_lua_count, name);
+    if (src != NULL && src->data != NULL) {
+        if (luaL_loadbuffer(L, (const char *)src->data, src->len, src->name) != LUA_OK) {
+            return lua_error(L);
+        }
+        return 1;
     }
     lua_pushfstring(L, "\n\tno embedded psi module '%s'", name);
     return 1;
@@ -5362,15 +3454,6 @@ static void psi_vm_register_embedded(lua_State *L) {
     lua_pushcfunction(L, psi_vm_embedded_searcher);
     lua_rawseti(L, -2, 2);
     lua_pop(L, 2); /* searchers + package */
-}
-
-static const struct psi_embedded_data *psi_vm_embedded_find(const char *name) {
-    const struct psi_embedded_data *e;
-    for (e = psi_embedded_lua_table; e->name != NULL; e++) {
-        if (strcmp(e->name, name) == 0)
-            return e;
-    }
-    return NULL;
 }
 
 int psi_vm_init(struct psi_vm *vm, const char *boot_file, FILE *input, FILE *output,
@@ -5431,29 +3514,23 @@ int psi_vm_init(struct psi_vm *vm, const char *boot_file, FILE *input, FILE *out
             return PSI_STATUS_ERROR;
         }
     } else {
-        const struct psi_embedded_data *boot = psi_vm_embedded_find("boot");
-        unsigned char *buf;
-        int load_rc;
-        if (boot == NULL) {
-            fprintf(stderr, "psi: no embedded boot module compiled in\n");
-            lua_close(vm->L);
-            vm->L = NULL;
-            return PSI_STATUS_ERROR;
+        const struct psi_embedded_data *boot_bc = psi_vm_bsearch_embedded(
+            psi_embedded_lua_bytecode_table, psi_embedded_lua_bytecode_count, "boot");
+        int load_rc = LUA_ERRRUN;
+        if (boot_bc != NULL && boot_bc->data != NULL) {
+            load_rc =
+                luaL_loadbufferx(vm->L, (const char *)boot_bc->data, boot_bc->len, "=boot", "B");
+        } else {
+            const struct psi_embedded_data *boot =
+                psi_vm_bsearch_embedded(psi_embedded_lua_table, psi_embedded_lua_count, "boot");
+            if (boot == NULL || boot->data == NULL) {
+                fprintf(stderr, "psi: no embedded boot module compiled in\n");
+                lua_close(vm->L);
+                vm->L = NULL;
+                return PSI_STATUS_ERROR;
+            }
+            load_rc = luaL_loadbuffer(vm->L, (const char *)boot->data, boot->len, "=boot");
         }
-        buf = (unsigned char *)malloc(boot->raw_len);
-        if (buf == NULL) {
-            lua_close(vm->L);
-            vm->L = NULL;
-            return PSI_STATUS_ERROR;
-        }
-        if (psi_vm_embedded_inflate(boot, buf, boot->raw_len) != PSI_STATUS_OK) {
-            free(buf);
-            lua_close(vm->L);
-            vm->L = NULL;
-            return PSI_STATUS_ERROR;
-        }
-        load_rc = luaL_loadbuffer(vm->L, (const char *)buf, boot->raw_len, "=boot");
-        free(buf);
         if (load_rc != LUA_OK || lua_pcall(vm->L, 0, 0, 0) != LUA_OK) {
             fprintf(stderr, "psi: embedded boot failed: %s\n", lua_tostring(vm->L, -1));
             lua_close(vm->L);

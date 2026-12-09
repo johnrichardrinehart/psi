@@ -1,5 +1,5 @@
 -- gen-docs.lua: emit psi.1 and rewrite the @generated:cli-options
--- region of docs/architecture.md from src/runtime/cli.c.
+-- region of docs/architecture.md from src/goose/cli.goose.
 --
 -- Most introspection happens at runtime via psi.doc + /describe +
 -- /apropos (lua/psi/doc.lua). Only the surface that someone needs
@@ -58,41 +58,24 @@ end
 
 -- -------------------------------------------------------- generators --
 
--- ----------------------------------------------------------- C parsing --
+-- --------------------------------------------------------- Goose parsing --
 
 local function parse_cli_options(source)
   local opts = {}
-  for short, long, var, desc in
-    source:gmatch('arg_str0%(([^,]+),%s*"([%w-]+)",%s*"([^"]+)",%s*"([^"]-)"%)')
-  do
-    opts[#opts + 1] = {
-      kind = "str",
-      short = short:match('"(.-)"'),
-      long = long,
-      var = var,
-      desc = desc,
-    }
-  end
-  for short, long, desc in
-    source:gmatch('arg_lit0%(([^,]+),%s*"([%w-]+)",%s*"([^"]-)"%)')
-  do
-    opts[#opts + 1] = {
-      kind = "lit",
-      short = short:match('"(.-)"'),
-      long = long,
-      desc = desc,
-    }
-  end
-  for short, long, var, desc in
-    source:gmatch('arg_int0%(([^,]+),%s*"([%w-]+)",%s*"([^"]+)",%s*"([^"]-)"%)')
-  do
-    opts[#opts + 1] = {
-      kind = "int",
-      short = short:match('"(.-)"'),
-      long = long,
-      var = var,
-      desc = desc,
-    }
+  for lhs, desc in source:gmatch('append_opt_line%(usage_buf,%s*"([^"]+)",%s*"([^"]+)"%)') do
+    local short = lhs:match("^%-([%w]),")
+    local long, var = lhs:match("%-%-([%w-]+)=([%w_-]+)$")
+    if not long then
+      long = lhs:match("%-%-([%w-]+)$")
+    end
+    if long then
+      opts[#opts + 1] = {
+        short = short,
+        long = long,
+        var = var,
+        desc = desc,
+      }
+    end
   end
   table.sort(opts, function(a, b)
     return a.long < b.long
@@ -101,7 +84,7 @@ local function parse_cli_options(source)
 end
 
 function M.cli_options_table()
-  local source = read_file("src/runtime/cli.c")
+  local source = read_file("src/goose/cli.goose")
   local opts = parse_cli_options(source)
   local lines = {
     "| Flag | Argument | Description |",
@@ -139,12 +122,12 @@ function M.man_page()
   emit(".B psi")
   emit("[\\fIoptions\\fR] [\\fImessage\\fR]")
   emit(".SH DESCRIPTION")
-  emit("psi is a small terminal coding agent. The host runtime is C89;")
+  emit("psi is a small terminal coding agent. The host runtime is Goose;")
   emit("the agent loop, providers, and TUI are pure Lua. With no flags,")
   emit("psi opens the inline TUI over the same runtime that")
   emit("\\fB--print\\fR, \\fB--agent\\fR, and \\fB--repl\\fR drive.")
   emit(".SH OPTIONS")
-  local cli = parse_cli_options(read_file("src/runtime/cli.c"))
+  local cli = parse_cli_options(read_file("src/goose/cli.goose"))
   for _, opt in ipairs(cli) do
     local label
     if opt.short and opt.short ~= "" then

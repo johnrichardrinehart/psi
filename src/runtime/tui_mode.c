@@ -13,6 +13,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include "psi/abort.h"
+#include "psi/goose_bridge.h"
 #include "psi/runtime.h"
 #include "psi/session.h"
 #include "psi/vm.h"
@@ -226,37 +227,28 @@ static void psi_tui_apply_raw_mode(struct termios *attrs) {
     attrs->c_cc[VTIME] = 0;
 }
 
-static void psi_tui_fprint_shell_quoted(FILE *out, const char *text) {
-    const char *p;
-
-    fputc('\'', out);
-    for (p = text != NULL ? text : ""; *p != '\0'; p++) {
-        if (*p == '\'') {
-            fputs("'\\''", out);
-        } else {
-            fputc(*p, out);
-        }
-    }
-    fputc('\'', out);
-}
-
 static void psi_tui_print_resume_command(const struct psi_session *session) {
-    if (session == NULL) {
+    (void)session;
+    gs_i64 len = 0;
+    const uint8_t *label = NULL;
+    if (psi_gs_session_has_id()) {
+        label = psi_gs_session_id(&len);
+    }
+    if ((label == NULL || len <= 0) && psi_gs_session_has_path()) {
+        label = psi_gs_session_path(&len);
+    }
+    if (label == NULL || len <= 0) {
         return;
     }
-    if (session->id != NULL && session->id[0] != '\0') {
-        fputs("\nResume with: psi --session ", stdout);
-        psi_tui_fprint_shell_quoted(stdout, session->id);
-        fputc('\n', stdout);
-        fflush(stdout);
-        return;
+    gs_i64 qlen = 0;
+    const uint8_t *quoted =
+        psi_gs_shell_quote(psi_sl_from_buf((const char *)label, (size_t)len), &qlen);
+    fputs("\nResume with: psi --session ", stdout);
+    if (quoted != NULL && qlen > 0) {
+        (void)fwrite(quoted, 1u, (size_t)qlen, stdout);
     }
-    if (session->path != NULL && session->path[0] != '\0') {
-        fputs("\nResume with: psi --session ", stdout);
-        psi_tui_fprint_shell_quoted(stdout, session->path);
-        fputc('\n', stdout);
-        fflush(stdout);
-    }
+    fputc('\n', stdout);
+    fflush(stdout);
 }
 
 static int psi_tui_enter_terminal(void) {
