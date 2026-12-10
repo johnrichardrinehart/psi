@@ -6,19 +6,34 @@
 -- Shared session lifecycle and observer composition live in
 -- psi.agent_session_runtime.
 
-local agent = require("psi.agent_session")
-local agent_runtime = require("psi.agent_session_runtime")
 local prelude = require("psi.prelude")
-local prompt = require("psi.prompt")
-local render = require("psi.render")
-local session = require("psi.session_manager")
+
+local function agent()
+  return psi.agent
+end
+
+local function agent_runtime()
+  return psi.agent_runtime
+end
+
+local function prompt()
+  return psi.prompt
+end
+
+local function render()
+  return psi.render
+end
+
+local function session()
+  return psi.session
+end
 
 local M = {}
 
 -- ---------- rendering helpers ----------
 
 local function fire(event, payload)
-  local text = render.handle_event(event, payload or {})
+  local text = render().handle_event(event, payload or {})
   if text ~= nil and text ~= "" then
     psi.stdout_write(text)
   end
@@ -27,9 +42,10 @@ end
 local json_parse_or = prelude.safe_json_decode
 
 local function choose_session_cli(infos)
+  local sess = session()
   io.stderr:write("Select a session to resume:\n")
   for i, info in ipairs(infos) do
-    io.stderr:write(string.format("  %d. %s\n", i, session.describe_session(info)))
+    io.stderr:write(string.format("  %d. %s\n", i, sess.describe_session(info)))
     for _, line in ipairs(info.preview or {}) do
       io.stderr:write("     " .. line .. "\n")
     end
@@ -43,7 +59,7 @@ local function choose_session_cli(infos)
 end
 
 local function bootstrap_runtime(opts, options)
-  local runtime = agent_runtime.new(opts)
+  local runtime = agent_runtime().new(opts)
   options = options or {}
   options.choose_session = options.choose_session or choose_session_cli
   options.on_continue_missing = options.on_continue_missing
@@ -111,9 +127,9 @@ function M.run_print(opts)
     io.stderr:write("failed to load session file: " .. tostring(load_err) .. "\n")
     return false
   end
-  session.append_user(opts.payload or "")
-  local reply = prompt.handle_print(opts.payload or "")
-  session.append_assistant(reply, { { type = "text", text = reply } }, {})
+  session().append_user(opts.payload or "")
+  local reply = prompt().handle_print(opts.payload or "")
+  session().append_assistant(reply, { { type = "text", text = reply } }, {})
   local saved, save_err = runtime:save()
   if not saved then
     io.stderr:write("failed to save session file: " .. tostring(save_err) .. "\n")
@@ -142,7 +158,7 @@ function M.run_eval(opts)
 end
 
 function M.run_system_prompt(_opts)
-  print(prompt.system_prompt())
+  print(prompt().system_prompt())
   return true
 end
 
@@ -228,7 +244,7 @@ local function handle_slash_command(runtime, line)
   if kind == "btw" then
     local question = tostring(action.payload or "")
     print("/btw " .. question)
-    local ok, answer = agent.side_question(question, {
+    local ok, answer = agent().side_question(question, {
       model = opts.model,
       max_tokens = 1024,
       context_chars = 24000,
@@ -258,7 +274,7 @@ local function handle_slash_command(runtime, line)
   end
   if kind == "tree" then
     local payload = action.payload or {}
-    local ok, result = agent.run_tree({
+    local ok, result = agent().run_tree({
       target = payload.target,
       summarize = payload.summarize,
       custom_instructions = payload.custom_instructions,
@@ -280,13 +296,13 @@ local function handle_slash_command(runtime, line)
       print("branch summary:\n" .. result.summary)
     end
     print("active branch leaf: " .. tostring(result.target))
-    print(result.tree or session.branch_tree_text())
+    print(result.tree or session().branch_tree_text())
     return true, false
   end
   if kind == "set-model" then
     opts.model = action.payload
-    agent.set_model(action.payload)
-    local saved, err = agent.remember_model(action.payload)
+    agent().set_model(action.payload)
+    local saved, err = agent().remember_model(action.payload)
     print("model set to " .. tostring(opts.model))
     if not saved then
       io.stderr:write("model changed but not saved: " .. tostring(err) .. "\n")
@@ -301,12 +317,12 @@ local function handle_slash_command(runtime, line)
     local value = action.payload
     opts.reasoning_effort = value
     opts.thinking_level = value == "none" and "off" or value
-    agent.set_reasoning_effort(value)
+    agent().set_reasoning_effort(value)
     print("reasoning effort set to " .. tostring(value or "none"))
     return true, false
   end
   if kind == "set-thinking" then
-    local ok, level = agent.set_thinking_level(action.payload, opts.model)
+    local ok, level = agent().set_thinking_level(action.payload, opts.model)
     if not ok then
       print(level)
       return true, false
@@ -329,7 +345,7 @@ local function handle_slash_command(runtime, line)
     return true, false
   end
   if kind == "resume-picker" then
-    local selected, err = session.resolve_resume_path(psi.cwd(), choose_session_cli)
+    local selected, err = session().resolve_resume_path(psi.cwd(), choose_session_cli)
     if not selected then
       io.stderr:write("resume failed: " .. tostring(err) .. "\n")
       return true, false
@@ -343,7 +359,7 @@ local function handle_slash_command(runtime, line)
     return true, false
   end
   if kind == "name" then
-    session.set_display_name(action.payload)
+    session().set_display_name(action.payload)
     runtime:save()
     print("name set to '" .. tostring(action.payload) .. "'")
     return true, false
@@ -436,13 +452,18 @@ function M.run(opts)
   opts = opts or {}
   psi.no_session = not not opts.no_session
   psi.no_context_files = not not opts.no_context_files
-  if psi.prompt_templates then
+  psi.no_prompt_templates = not not opts.no_prompt_templates
+  psi.prompt_template_file = opts.prompt_template_file
+  local loaded_pt = rawget(psi, "prompt_templates")
+  if loaded_pt then
     if opts.no_prompt_templates then
-      psi.prompt_templates.set_enabled(false)
+      loaded_pt.set_enabled(false)
     end
     if opts.prompt_template_file then
-      psi.prompt_templates.load_path(opts.prompt_template_file)
+      loaded_pt.load_path(opts.prompt_template_file)
     end
+  elseif opts.prompt_template_file then
+    local _ = psi.prompt_templates
   end
   local fn = DISPATCH[opts.mode]
   if not fn then
