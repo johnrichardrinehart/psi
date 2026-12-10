@@ -395,7 +395,11 @@
                         test "$train_out" = "pgo-train-ok"
                       )
 
+                      profraw_count=$(ls -1 "$pgo_dir"/*.profraw 2>/dev/null | wc -l)
+                      echo "PGO training emitted $profraw_count profraw file(s)"
+                      test "$profraw_count" -gt 0
                       llvm-profdata merge -o "$pgo_dir/psi.profdata" "$pgo_dir"/*.profraw
+                      test -s "$pgo_dir/psi.profdata"
 
                       echo "=== PGO Stage 2: profile-guided Clang Full LTO build (Goose + Lua 5.5) ==="
                       pgo_use_flags="-fprofile-instr-use=$pgo_dir/psi.profdata -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"

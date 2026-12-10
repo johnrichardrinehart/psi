@@ -28,6 +28,7 @@
 #include <sys/ioctl.h>
 #endif
 #include <dirent.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 
@@ -1062,17 +1063,31 @@ static int lfn_read_file_slice(lua_State *L) {
     if (max_bytes <= 0 || max_bytes > PSI_VM_FILE_WRITE_MAX_BYTES) {
         max_bytes = PSI_VM_READ_FILE_MAX_BYTES;
     }
-    if (!psi_vm_file_is_regular(path)) {
-        lua_pushnil(L);
-        return 1;
-    }
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         lua_pushnil(L);
         return 1;
     }
+    struct stat st_file;
+    if (fstat(fd, &st_file) != 0 || !S_ISREG(st_file.st_mode)) {
+        close(fd);
+        lua_pushnil(L);
+        return 1;
+    }
 
     psi_gs_slice_begin((gs_i64)offset, (gs_i64)limit, (gs_i64)max_bytes);
+    if (st_file.st_size > 0 && st_file.st_size <= (off_t)(64u << 20)) {
+        size_t map_len = (size_t)st_file.st_size;
+        void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) {
+            (void)madvise(mapped, map_len, MADV_SEQUENTIAL);
+            psi_gs_slice_feed(psi_sl_from_buf((const char *)mapped, map_len));
+            (void)munmap(mapped, map_len);
+            close(fd);
+            psi_gs_slice_finish();
+            goto emit_slice_result;
+        }
+    }
     unsigned char read_buffer[65536];
     for (;;) {
         ssize_t r = read(fd, read_buffer, sizeof(read_buffer));
@@ -1088,6 +1103,8 @@ static int lfn_read_file_slice(lua_State *L) {
     }
     close(fd);
     psi_gs_slice_finish();
+
+emit_slice_result:;
 
     __typeof__(psi_gs_slice_state()) st = psi_gs_slice_state();
     gs_i64 blen = 0;

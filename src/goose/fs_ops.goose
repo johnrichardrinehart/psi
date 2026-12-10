@@ -42,7 +42,7 @@ fn slice_feed(chunk: const u8[:]) {
     slice_st.saw_any = true;
     slice_st.last_was_nl = chunk[n - 1] == '\n';
 
-    // Fast path: once past requested window or byte cap, count newlines in SIMD.
+    // Fast path 1: already past requested window or byte cap.
     if slice_st.truncated_by_bytes || (slice_st.line >= slice_st.offset && (slice_st.line - slice_st.offset) >= slice_st.limit) {
         if !slice_st.truncated_by_bytes {
             slice_st.truncated_by_lines = true;
@@ -53,20 +53,35 @@ fn slice_feed(chunk: const u8[:]) {
         return;
     }
 
-    // Fast path: before requested window, count newlines in one SIMD pass and
-    // skip the chunk when the window starts strictly after all bytes in it.
-    if slice_st.line < slice_st.offset {
-        let nl = count_byte(chunk, '\n');
+    var pos: i64 = 0;
+
+    // Fast path 2: before requested window, skip in 16 KiB SIMD blocks.
+    while slice_st.line < slice_st.offset && pos < n {
+        let rem = n - pos;
+        let blk = if rem > 16384 { 16384 } else { rem };
+        let nl = count_byte(chunk[pos..pos + blk], '\n');
         let next_line = slice_st.line + nl;
-        if next_line < slice_st.offset || (next_line == slice_st.offset && chunk[n - 1] == '\n') {
+        if next_line < slice_st.offset || (next_line == slice_st.offset && chunk[pos + blk - 1] == '\n') {
             slice_st.total_lines += nl;
             slice_st.line = next_line;
-            return;
+            pos += blk;
+        } else {
+            break;
         }
     }
 
-    var pos: i64 = 0;
     while pos < n {
+        // Fast path 3: exited window or hit byte cap mid-chunk; count tail in SIMD.
+        if slice_st.truncated_by_bytes || (slice_st.line >= slice_st.offset && (slice_st.line - slice_st.offset) >= slice_st.limit) {
+            if !slice_st.truncated_by_bytes {
+                slice_st.truncated_by_lines = true;
+            }
+            let nl = count_byte(chunk[pos..n], '\n');
+            slice_st.total_lines += nl;
+            slice_st.line += nl;
+            return;
+        }
+
         // Jump to next newline via memchr.
         let rel = find_byte(chunk[pos..n], '\n');
         let has_nl = rel >= 0;

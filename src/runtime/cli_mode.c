@@ -212,8 +212,9 @@ static int psi_run_via_lua(const struct psi_cli_options *options) {
     psi_restore_sigint();
     if (options->mode == PSI_CLI_MODE_EVAL || options->mode == PSI_CLI_MODE_PRINT ||
         options->mode == PSI_CLI_MODE_SYSTEM_PROMPT || options->mode == PSI_CLI_MODE_COMPACT) {
-        fflush(NULL);
-        _exit(status == PSI_STATUS_OK ? 0 : 1);
+        /* Skip lua_close() teardown on one-shot CLI exit while still running
+         * libc atexit handlers (flushes stdio and LLVM PGO profiles). */
+        exit(status == PSI_STATUS_OK ? 0 : 1);
     }
     psi_vm_destroy(&vm);
     psi_session_free(&session);

@@ -58,13 +58,11 @@ int main(int argc, char **argv) {
     __typeof__(psi_gs_cli_options()) gopts = psi_gs_cli_options();
     if (gopts.mode_g == PSI_CLI_MODE_HELP) {
         psi_cli_usage(prog);
-        fflush(stdout);
-        _exit(0);
+        exit(0);
     }
     if (gopts.mode_g == PSI_CLI_MODE_VERSION) {
         fputs(PSI_VERSION "\n", stdout);
-        fflush(stdout);
-        _exit(0);
+        exit(0);
     }
 
     struct psi_cli_options opts;
