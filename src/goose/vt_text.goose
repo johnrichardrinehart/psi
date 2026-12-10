@@ -1,5 +1,7 @@
 namespace vt_text;
 
+import std;
+
 let ESC:         u8  = 0x1b;
 let BEL:         u8  = 0x07;
 let TAB:         u8  = 0x09;
@@ -304,14 +306,8 @@ fn next_cluster(text: const u8[:], start: i64) -> i64, i32 {
 }
 
 fn find_esc(text: const u8[:], start: i64) -> i64 {
-    var i = start;
-    while i < text.len {
-        if text[i] == ESC {
-            return i;
-        }
-        i += 1;
-    }
-    return text.len;
+    let rel = find_byte(text[start..text.len], ESC);
+    return if rel >= 0 { start + rel } else { text.len };
 }
 
 fn strip_ansi(text: const u8[:]) -> const u8[:] {
@@ -346,14 +342,27 @@ fn visible_width(text: const u8[:]) -> i64 {
     var width: i64 = 0;
     let n = text.len;
     while i < n {
-        let b = text[i];
-        if b >= 0x20 && b < 0x7f {
-            if i + 1 >= n || text[i + 1] < 0x80 {
-                width += 1;
-                i += 1;
+        let hit = find_vt_special(text[i..n]);
+        if hit < 0 {
+            width += n - i;
+            break;
+        }
+        if hit > 0 {
+            let stop = i + hit;
+            if text[stop] >= 0x80 {
+                // Keep the final ASCII byte before UTF-8 for combining-mark clustering.
+                let safe = hit - 1;
+                width += safe;
+                i += safe;
+                let nxt, cw = next_cluster(text, i);
+                width += cw;
+                i = nxt;
                 continue;
             }
+            width += hit;
+            i = stop;
         }
+        let b = text[i];
         if b == ESC {
             let next_i = read_escape(text, i);
             if next_i >= 0 {
@@ -386,17 +395,41 @@ fn byte_index_for_width(text: const u8[:], max_width: i64, start_pos: i64, end_p
     let slice = text[0..end];
     var seen: i64 = 0;
     while i < end {
-        let b = slice[i];
-        if b >= 0x20 && b < 0x7f {
-            if i + 1 >= end || slice[i + 1] < 0x80 {
-                if seen + 1 > max_width {
+        let hit = find_vt_special(slice[i..end]);
+        if hit < 0 {
+            let rem = max_width - seen;
+            return if i + rem < end { i + rem } else { end };
+        }
+        if hit > 0 {
+            let stop = i + hit;
+            let safe = if slice[stop] >= 0x80 { hit - 1 } else { hit };
+            if safe > 0 {
+                let rem = max_width - seen;
+                if safe > rem {
+                    return i + rem;
+                }
+                seen += safe;
+                i += safe;
+                if slice[stop] >= 0x80 {
+                    let nxt, cw = next_cluster(slice, i);
+                    if seen + cw > max_width {
+                        return i;
+                    }
+                    seen += cw;
+                    i = nxt;
+                    continue;
+                }
+            } else {
+                let nxt, cw = next_cluster(slice, i);
+                if seen + cw > max_width {
                     return i;
                 }
-                seen += 1;
-                i += 1;
+                seen += cw;
+                i = nxt;
                 continue;
             }
         }
+        let b = slice[i];
         if b == ESC {
             let next_i = read_escape(slice, i);
             if next_i >= 0 {
@@ -434,6 +467,7 @@ struct WrapState {
     line_count:          i64,
     line_width:          i64,
     word_width:          i64,
+    word_has_esc:        bool,
     pending_space:       bool,
     pending_space_width: i64,
     soft_wrapped:        bool,
@@ -478,15 +512,18 @@ fn wrap_update_escape(st: WrapState&, seq: const u8[:]) {
 fn wrap_update_from_text(st: WrapState&, text: const u8[:]) {
     var i: i64 = 0;
     while i < text.len {
-        if text[i] == ESC {
-            let next_i = read_escape(text, i);
-            if next_i >= 0 {
-                wrap_update_escape(st, text[i..next_i]);
-                i = next_i;
-                continue;
-            }
+        let rel = find_byte(text[i..text.len], ESC);
+        if rel < 0 {
+            return;
         }
-        i += 1;
+        i += rel;
+        let next_i = read_escape(text, i);
+        if next_i >= 0 {
+            wrap_update_escape(st, text[i..next_i]);
+            i = next_i;
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -552,7 +589,9 @@ fn wrap_flush_word(st: WrapState&) {
 
     if st.word_width <= st.width {
         wrap_append_piece(st, wrap_word, st.word_width);
-        wrap_update_from_text(st, wrap_word);
+        if st.word_has_esc {
+            wrap_update_from_text(st, wrap_word);
+        }
     } else {
         var j: i64 = 0;
         while j < wrap_word.len {
@@ -573,6 +612,7 @@ fn wrap_flush_word(st: WrapState&) {
     }
     wrap_word.clear();
     st.word_width = 0;
+    st.word_has_esc = false;
 }
 
 fn wrap_ansi_to_lua_table(L: u64, table_idx: i32, text: const u8[:], width_arg: i64, preserve_ws: bool) {
@@ -588,6 +628,7 @@ fn wrap_ansi_to_lua_table(L: u64, table_idx: i32, text: const u8[:], width_arg: 
         line_count:          0,
         line_width:          0,
         word_width:          0,
+        word_has_esc:        false,
         pending_space:       false,
         pending_space_width: 0,
         soft_wrapped:        false,
@@ -621,27 +662,53 @@ fn wrap_ansi_to_lua_table(L: u64, table_idx: i32, text: const u8[:], width_arg: 
         }
     } else {
         var i: i64 = 0;
-        while i < text.len {
-            if text[i] == ESC {
+        let n = text.len;
+        while i < n {
+            let b0 = text[i];
+            if b0 > SPACE && b0 < 0x7f {
+                // Fast bulk ASCII word scan (stop before space, control, or UTF-8).
+                var j = i + 1;
+                while j < n {
+                    let c = text[j];
+                    if c <= SPACE || c >= 0x7f {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < n && text[j] >= 0x80 && j > i {
+                    // Leave final ASCII byte for combining-mark clustering.
+                    j -= 1;
+                }
+                if j > i {
+                    wrap_word.append(text[i..j]);
+                    st.word_width += j - i;
+                    i = j;
+                    continue;
+                }
+            }
+            if b0 == ESC {
                 let next_i = read_escape(text, i);
                 if next_i >= 0 {
                     wrap_word.append(text[i..next_i]);
+                    st.word_has_esc = true;
                     i = next_i;
                     continue;
                 }
             }
-            let nl_end = hard_newline_end(text, i);
-            if nl_end >= 0 {
-                wrap_flush_word(st);
-                wrap_push_line(st, false);
-                st.line_width = 0;
-                st.pending_space = false;
-                st.pending_space_width = 0;
-                st.soft_wrapped = false;
-                i = nl_end;
-                continue;
+            if b0 == '\r' || b0 == '\n' {
+                let nl_end = hard_newline_end(text, i);
+                if nl_end >= 0 {
+                    wrap_flush_word(st);
+                    wrap_push_line(st, false);
+                    st.line_width = 0;
+                    st.pending_space = false;
+                    st.pending_space_width = 0;
+                    st.soft_wrapped = false;
+                    i = nl_end;
+                    continue;
+                }
             }
-            if text[i] == SPACE || text[i] == TAB {
+            if b0 == SPACE || b0 == TAB {
                 let nxt, cw = next_cluster(text, i);
                 wrap_flush_word(st);
                 st.pending_space = true;

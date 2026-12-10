@@ -48,7 +48,7 @@ GIT_COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || printf unknown)
 endif
 
 STRICT_CFLAGS   ?= -std=gnu11 -Wall -Wextra -Wno-unused-const-variable
-GOOSE_C_CFLAGS  ?= -std=gnu11 -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-sign-compare -Wno-missing-field-initializers
+GOOSE_C_CFLAGS  ?= -std=gnu11 -DGS_NATURAL_SCALARS=1 -Wno-unused-function -Wno-unused-variable -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-sign-compare -Wno-missing-field-initializers
 LTO_CFLAGS      := $(if $(filter 1,$(LTO)),-flto=full,)
 LTO_LDFLAGS     := $(if $(filter 1,$(LTO)),-flto=full,)
 
@@ -65,6 +65,7 @@ CA_BUNDLE_FILE ?=
 LIBCURL_PATH  ?=
 
 GOOSE_ENTRY   := src/goose/main.goose
+GOOSE_FLAGS   ?= -DGS_FAST_STARTUP=1 -DGS_FAST_EXPORTS=1 -DGS_NATURAL_SCALARS=1 -DGS_NSW_ARITH=1
 GOOSE_SOURCES := $(sort $(wildcard src/goose/*.goose))
 GOOSE_GEN_C   := $(BUILD_DIR)/goose_psi.c
 GOOSE_GEN_H   := $(BUILD_DIR)/goose_psi.h
@@ -107,6 +108,7 @@ LUA_PKG_CONFIG ?= lua5.5
 GHOSTTY_VT_PKG_CONFIG ?= libghostty-vt-static
 
 LOCAL_CPPFLAGS := -Iinclude -I$(BUILD_DIR) -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 \
+                  -DGS_NATURAL_SCALARS=1 \
                   -DPSI_LUA_BOOT_FILE=\"$(LUA_BOOT_FILE)\" \
                   -DPSI_GIT_COMMIT=\"$(GIT_COMMIT)\" \
                   -DPSI_ENABLE_TUI=$(TUI) \
@@ -178,7 +180,7 @@ $(LINK_CONFIG): FORCE
 $(HOST_CONFIG): FORCE
 	$(call update_config,$(HOST_CC) $(HOST_CFLAGS))
 $(GOOSE_CONFIG): FORCE
-	$(call update_config,$(GOOSE) --standalone -O2 $(GOOSE_ENTRY))
+	$(call update_config,$(GOOSE) --standalone -O2 $(GOOSE_FLAGS) $(GOOSE_ENTRY))
 $(LUA_BC_CONFIG): FORCE
 	$(call update_config,--table=psi_embedded_lua_bytecode_table --luac=$(LUAC) $(LUA_SOURCES))
 $(LUA_CONFIG): FORCE
@@ -190,7 +192,7 @@ $(CA_CONFIG): FORCE
 
 # ---- Goose -> C codegen ----
 $(GOOSE_GEN_C) $(GOOSE_GEN_H) &: $(GOOSE_SOURCES) $(GOOSE_CONFIG) | $(BUILD_DIR)
-	$(GOOSE) --standalone -O2 --header $(GOOSE_GEN_H) -o $(GOOSE_GEN_C) $(GOOSE_ENTRY)
+	$(GOOSE) --standalone -O2 $(GOOSE_FLAGS) --header $(GOOSE_GEN_H) -o $(GOOSE_GEN_C) $(GOOSE_ENTRY)
 
 $(GOOSE_GEN_O): $(GOOSE_GEN_C) $(COMPILE_CONFIG)
 	@mkdir -p $(@D)

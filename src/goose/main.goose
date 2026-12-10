@@ -18,18 +18,18 @@ export fn psi_gs_cli_options() -> cli::Options {
     return cli::opts;
 }
 
-export fn psi_gs_cli_payload() -> const u8[:] { return cli::payload_buf; }
-export fn psi_gs_cli_boot() -> const u8[:] { return cli::boot_buf; }
-export fn psi_gs_cli_session() -> const u8[:] { return cli::session_buf; }
-export fn psi_gs_cli_model() -> const u8[:] { return cli::model_buf; }
-export fn psi_gs_cli_thinking() -> const u8[:] { return cli::thinking_buf; }
-export fn psi_gs_cli_layout() -> const u8[:] { return cli::layout_buf; }
-export fn psi_gs_cli_template() -> const u8[:] { return cli::template_buf; }
-export fn psi_gs_cli_error() -> const u8[:] { return cli::err_buf; }
+export fn psi_gs_cli_payload() -> const u8[:] { return cli::span_bytes(cli::payload_span); }
+export fn psi_gs_cli_boot() -> const u8[:] { return cli::span_bytes(cli::boot_span); }
+export fn psi_gs_cli_session() -> const u8[:] { return cli::span_bytes(cli::session_span); }
+export fn psi_gs_cli_model() -> const u8[:] { return cli::span_bytes(cli::model_span); }
+export fn psi_gs_cli_thinking() -> const u8[:] { return cli::span_bytes(cli::thinking_span); }
+export fn psi_gs_cli_layout() -> const u8[:] { return cli::span_bytes(cli::layout_span); }
+export fn psi_gs_cli_template() -> const u8[:] { return cli::span_bytes(cli::template_span); }
+export fn psi_gs_cli_error() -> const u8[:] { return cli::span_bytes(cli::err_span); }
 
 export fn psi_gs_cli_usage(prog: const u8[:]) -> const u8[:] {
     cli::build_usage(prog);
-    return cli::usage_buf;
+    return cli::span_bytes(cli::usage_span);
 }
 
 // ---- Path & shell exports ----

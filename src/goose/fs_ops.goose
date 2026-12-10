@@ -1,5 +1,7 @@
 namespace fs_ops;
 
+import std;
+
 struct SliceState {
     offset:             i64,
     limit:              i64,
@@ -40,46 +42,35 @@ fn slice_feed(chunk: const u8[:]) {
     slice_st.saw_any = true;
     slice_st.last_was_nl = chunk[n - 1] == '\n';
 
-    // Fast path: once past requested window or byte cap, only count newlines.
+    // Fast path: once past requested window or byte cap, count newlines in SIMD.
     if slice_st.truncated_by_bytes || (slice_st.line >= slice_st.offset && (slice_st.line - slice_st.offset) >= slice_st.limit) {
         if !slice_st.truncated_by_bytes {
             slice_st.truncated_by_lines = true;
         }
-        var nl: i64 = 0;
-        for b in chunk {
-            if b == '\n' {
-                nl += 1;
-            }
-        }
+        let nl = count_byte(chunk, '\n');
         slice_st.total_lines += nl;
         slice_st.line += nl;
         return;
     }
 
-    // Fast path: before requested window, count newlines in one linear pass and
-    // skip the chunk when the window starts after it.
+    // Fast path: before requested window, count newlines in one SIMD pass and
+    // skip the chunk when the window starts strictly after all bytes in it.
     if slice_st.line < slice_st.offset {
-        var nl: i64 = 0;
-        for b in chunk {
-            if b == '\n' {
-                nl += 1;
-            }
-        }
-        if slice_st.line + nl <= slice_st.offset {
+        let nl = count_byte(chunk, '\n');
+        let next_line = slice_st.line + nl;
+        if next_line < slice_st.offset || (next_line == slice_st.offset && chunk[n - 1] == '\n') {
             slice_st.total_lines += nl;
-            slice_st.line += nl;
+            slice_st.line = next_line;
             return;
         }
     }
 
     var pos: i64 = 0;
     while pos < n {
-        // Find next newline from pos
-        var nl_pos = pos;
-        while nl_pos < n && chunk[nl_pos] != '\n' {
-            nl_pos += 1;
-        }
-        let has_nl = nl_pos < n;
+        // Jump to next newline via memchr.
+        let rel = find_byte(chunk[pos..n], '\n');
+        let has_nl = rel >= 0;
+        let nl_pos = if has_nl { pos + rel } else { n };
         let seg_end = if has_nl { nl_pos + 1 } else { n };
 
         let in_window = slice_st.line >= slice_st.offset && (slice_st.line - slice_st.offset) < slice_st.limit;

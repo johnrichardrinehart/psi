@@ -7,17 +7,9 @@
 -- public namespace names stay short; underlying file paths mirror
 -- pi-mono (e.g. psi.session → psi.session_manager).
 
--- Generational GC by default; PSI_GC_MODE=incremental or off overrides it.
-do
-  local mode = os.getenv("PSI_GC_MODE")
-  if mode == "off" then
-    collectgarbage("stop")
-  elseif mode == "incremental" then
-    collectgarbage("incremental")
-  else
-    collectgarbage("generational")
-  end
-end
+-- Pause GC during bootstrap module loading so no collection sweeps run
+-- while boot.lua requires 67 modules; PSI_GC_MODE activates at the end.
+collectgarbage("stop")
 
 psi.prelude = require("psi.prelude")
 psi.platform = require("psi.platform")
@@ -250,3 +242,17 @@ if psi.load_user_extensions ~= false then
 end
 psi.theme.apply_configured({ preserve_current = true })
 psi.prompt_templates.load()
+
+-- Activate configured GC mode once bootstrap module loading finishes.
+do
+  local mode = os.getenv("PSI_GC_MODE")
+  if mode == "off" then
+    collectgarbage("stop")
+  elseif mode == "incremental" then
+    collectgarbage("restart")
+    collectgarbage("incremental")
+  else
+    collectgarbage("restart")
+    collectgarbage("generational")
+  end
+end

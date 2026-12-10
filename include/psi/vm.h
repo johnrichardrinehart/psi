@@ -6,8 +6,11 @@
 #include "psi/common.h"
 #include "psi/host_ops.h"
 
+struct psi_lua_arena;
+
 struct psi_vm {
     lua_State *L;
+    struct psi_lua_arena *lua_arena;
     const char *boot_file;
     struct psi_host_context host;
     int tui_active;

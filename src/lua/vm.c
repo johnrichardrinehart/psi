@@ -3456,6 +3456,16 @@ static void psi_vm_register_embedded(lua_State *L) {
     lua_pop(L, 2); /* searchers + package */
 }
 
+static int psi_lua_panic(lua_State *L) {
+    const char *msg = lua_tostring(L, -1);
+    if (msg == NULL) {
+        msg = "error object is not a string";
+    }
+    fprintf(stderr, "PANIC: unprotected error in call to Lua API (%s)\n", msg);
+    fflush(stderr);
+    return 0;
+}
+
 int psi_vm_init(struct psi_vm *vm, const char *boot_file, FILE *input, FILE *output,
     FILE *error_output, int load_extensions, int interactive, int trust_override) {
     PSI_UNUSED(input);
@@ -3470,9 +3480,21 @@ int psi_vm_init(struct psi_vm *vm, const char *boot_file, FILE *input, FILE *out
     vm->tui_tick_callback_ref = PSI_VM_NOREF;
     vm->tui_tool_progress_callback_ref = PSI_VM_NOREF;
 
-    vm->L = luaL_newstate();
+    vm->lua_arena = psi_lua_arena_new();
+    if (vm->lua_arena != NULL) {
+        vm->L = lua_newstate(psi_lua_arena_alloc, vm->lua_arena, luaL_makeseed(NULL));
+        if (vm->L != NULL) {
+            lua_atpanic(vm->L, psi_lua_panic);
+        } else {
+            psi_lua_arena_destroy(vm->lua_arena);
+            vm->lua_arena = NULL;
+        }
+    } else {
+        vm->L = luaL_newstate();
+    }
     if (!vm->L)
         return PSI_STATUS_ERROR;
+    lua_gc(vm->L, LUA_GCSTOP);
     luaL_openlibs(vm->L);
 
     PSI_VM_HOST(vm->L) = &vm->host;
@@ -3559,6 +3581,8 @@ void psi_vm_destroy(struct psi_vm *vm) {
     PSI_VM_HOST(vm->L) = NULL;
     lua_close(vm->L);
     vm->L = NULL;
+    psi_lua_arena_destroy(vm->lua_arena);
+    vm->lua_arena = NULL;
     vm->host.session = NULL;
     vm->host.vm = NULL;
 }

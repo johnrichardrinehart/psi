@@ -228,6 +228,32 @@
             local sl = psi.read_file_slice(big_path, off, 120, 65536)
             assert(sl and sl.total_lines == 2000)
           end
+          -- 6. TUI chrome layout + fragmented SSE + Lua VM arithmetic loop
+          local tui_st = require("psi.tui_status")
+          local tui_lay = require("psi.tui_layout")
+          local status_arg = psi.json_encode({ width = 80, model = "claude-sonnet-4-5", provider = "anthropic", tokens = 12345, cost = 0.12, cwd = "/tmp" })
+          local input_arg = psi.json_encode({ width = 80, height = 24, text = "PGO training prompt text for input layout.", cursor = 16 })
+          for _ = 1, 80 do
+            local s = tui_st.status_bar(status_arg)
+            local g = tui_lay.geometry(80, 24)
+            local l = tui_lay.input_layout(input_arg)
+            assert(s and g and l)
+          end
+          local sp = require("psi.stream_parser")
+          local sse_p = sp.sse_parser()
+          local sse_seen = 0
+          for _ = 1, 20 do
+            sp.push_sse(sse_p, "event: delta\ndata: {\"text\":\"hello\"}\n\n", {
+              multi_data = true,
+              on_event = function(_, d) if psi.json_decode(d) then sse_seen = sse_seen + 1 end end,
+            })
+          end
+          assert(sse_seen == 20)
+          local vm_acc = 0
+          for i = 1, 150000 do
+            vm_acc = vm_acc + (i * 3) % 97
+          end
+          assert(vm_acc > 0)
           local ls_res = psi.tool_call("ls", { path = tmp_dir })
           assert(type(ls_res) == "table")
           return "pgo-train-ok"
@@ -305,7 +331,7 @@
                     CC="$cc_bin -std=gnu99" \
                     AR="$ar_bin rcu" \
                     RANLIB="$ranlib_bin" \
-                    SYSCFLAGS="${luaPlatformFlag} -fPIC" \
+                    SYSCFLAGS="${luaPlatformFlag} -DMINSTRTABSIZE=4096 -fPIC" \
                     MYCFLAGS="-O3 -flto=full ${targetCpuFlags} $extra_cflags"
                 }
 

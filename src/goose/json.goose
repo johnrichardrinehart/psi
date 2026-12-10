@@ -1,6 +1,7 @@
 namespace psi_json;
 
 import ffi;
+import std;
 
 let DEPTH_MAX: i32 = 1000;
 
@@ -44,25 +45,29 @@ extern fn psi_lua_mark_array(L: u64);
 extern fn psi_c_format_f64_ptr(val: f64, out_len: i64&) -> u64;
 extern fn psi_c_parse_f64(s: const u8[:], out: f64&) -> bool;
 
-fn copy_lua_str(L: u64, idx: i32, out: u8[>..]&) {
-    out.clear();
+fn view_lua_str(L: u64, idx: i32) -> const u8[:] {
     var len: i64 = 0;
     let p = psi_lua_tolstring_ptr(L, idx, len);
-    if p != 0 && len > 0 {
-        let _ = ffi::bytes(p, len, out);
-    }
+    return ffi::view_bytes(p, len);
 }
 
 fn format_f64_into(val: f64, out: u8[>..]&) {
-    var len: i64 = 0;
-    let p = psi_c_format_f64_ptr(val, len);
-    if p != 0 && len > 0 {
-        let _ = ffi::bytes(p, len, out);
+    // Non-finite (NaN / +/-Inf) serializes as JSON null.
+    if val != val || val > 1.7976931348623157e308 || val < -1.7976931348623157e308 {
+        out.append("null");
+        return;
     }
+    if val >= -9007199254740991.0 && val <= 9007199254740991.0 {
+        let iv = val as! i64;
+        if iv == val {
+            append_i64(iv, out);
+            return;
+        }
+    }
+    append_f64(val, out);
 }
 
 var enc_out:      u8[>..];
-var enc_tmp:      u8[>..];
 var dec_scratch:  u8[>..];
 var idx_type_buf: u8[>..];
 var idx_ts_buf:   u8[>..];
@@ -83,18 +88,19 @@ fn bytes_eq(a: const u8[:], b: const u8[:]) -> bool {
 
 fn append_json_string(out: u8[>..]&, s: const u8[:]) {
     out.push('"');
-    var start: i64 = 0;
     let n = s.len;
-    var i: i64 = 0;
-    while i < n {
-        let ch = s[i];
-        if ch >= 0x20 && ch != '"' && ch != '\\' {
-            i += 1;
-            continue;
+    var start: i64 = 0;
+    while start < n {
+        let rel = find_json_escape(s[start..n]);
+        if rel < 0 {
+            out.append(s[start..n]);
+            break;
         }
+        let i = start + rel;
         if i > start {
             out.append(s[start..i]);
         }
+        let ch = s[i];
         if ch == '"' {
             out.append("\\\"");
         } else if ch == '\\' {
@@ -115,10 +121,6 @@ fn append_json_string(out: u8[>..]&, s: const u8[:]) {
             out.push("0123456789abcdef"[(ch & 0x0f) as! i64]);
         }
         start = i + 1;
-        i += 1;
-    }
-    if start < n {
-        out.append(s[start..n]);
     }
     out.push('"');
 }
@@ -128,9 +130,9 @@ fn table_is_array(L: u64, raw_idx: i32) -> bool {
     if psi_lua_getmetatable(L, idx) != 0 {
         let t = psi_lua_getfield(L, -1, "__jsontype");
         if t == LUA_TSTRING {
-            copy_lua_str(L, -1, enc_tmp);
-            let is_arr = bytes_eq(enc_tmp, "array");
-            let is_obj = bytes_eq(enc_tmp, "object");
+            let jsontype = view_lua_str(L, -1);
+            let is_arr = bytes_eq(jsontype, "array");
+            let is_obj = bytes_eq(jsontype, "object");
             psi_lua_pop(L, 2);
             if is_arr { return true; }
             if is_obj { return false; }
@@ -139,18 +141,37 @@ fn table_is_array(L: u64, raw_idx: i32) -> bool {
         }
     }
 
-    var count: i64 = 0;
+    let rlen = psi_lua_rawlen(L, idx);
+    var count:   i64 = 0;
+    var max_int: i64 = 0;
+    var all_pos_int = true;
     psi_lua_pushnil(L);
     while psi_lua_next(L, idx) != 0 {
-        if psi_lua_type(L, -2) == LUA_TSTRING {
+        let kt = psi_lua_type(L, -2);
+        if kt == LUA_TSTRING {
             psi_lua_pop(L, 2);
             return false;
+        }
+        if kt == LUA_TNUMBER && psi_lua_isinteger(L, -2) != 0 {
+            let k = psi_lua_tointeger(L, -2);
+            if k >= 1 {
+                if k > max_int {
+                    max_int = k;
+                }
+            } else {
+                all_pos_int = false;
+            }
+        } else {
+            all_pos_int = false;
         }
         count += 1;
         psi_lua_pop(L, 1);
     }
     if count == 0 {
         return false;
+    }
+    if all_pos_int && max_int == count && count == rlen {
+        return true;
     }
     for i in 1..count + 1 {
         let vt = psi_lua_rawgeti(L, idx, i);
@@ -170,8 +191,7 @@ recursive fn encode_value(L: u64, raw_idx: i32, depth: i32) -> bool {
     let t = psi_lua_type(L, idx);
 
     if t == LUA_TSTRING {
-        copy_lua_str(L, idx, enc_tmp);
-        append_json_string(enc_out, enc_tmp);
+        append_json_string(enc_out, view_lua_str(L, idx));
         return true;
     }
     if t == LUA_TBOOLEAN {
@@ -180,7 +200,7 @@ recursive fn encode_value(L: u64, raw_idx: i32, depth: i32) -> bool {
     }
     if t == LUA_TNUMBER {
         if psi_lua_isinteger(L, idx) != 0 {
-            format(enc_out, psi_lua_tointeger(L, idx));
+            append_i64(psi_lua_tointeger(L, idx), enc_out);
         } else {
             format_f64_into(psi_lua_tonumber(L, idx), enc_out);
         }
@@ -241,8 +261,7 @@ recursive fn encode_value(L: u64, raw_idx: i32, depth: i32) -> bool {
                                     enc_out.push(',');
                                 }
                                 first = false;
-                                copy_lua_str(L, -2, enc_tmp);
-                                append_json_string(enc_out, enc_tmp);
+                                append_json_string(enc_out, view_lua_str(L, -2));
                                 enc_out.push(':');
                                 if !encode_value(L, -1, depth - 1) {
                                     psi_lua_pop(L, 5);
@@ -277,13 +296,13 @@ recursive fn encode_value(L: u64, raw_idx: i32, depth: i32) -> bool {
                     }
                 }
                 if !skip {
-                    copy_lua_str(L, -2, enc_tmp);
-                    if !bytes_eq(enc_tmp, "__kind") && !bytes_eq(enc_tmp, "__jsontype") {
+                    let key_s = view_lua_str(L, -2);
+                    if !bytes_eq(key_s, "__kind") && !bytes_eq(key_s, "__jsontype") {
                         if !first {
                             enc_out.push(',');
                         }
                         first = false;
-                        append_json_string(enc_out, enc_tmp);
+                        append_json_string(enc_out, key_s);
                         enc_out.push(':');
                         if !encode_value(L, -1, depth - 1) {
                             psi_lua_pop(L, 2);
@@ -377,15 +396,8 @@ fn append_utf8(out: u8[>..]&, cp: u32) -> bool {
 }
 
 fn find_next_special(src: const u8[:], start: i64) -> i64 {
-    var i = start;
-    while i < src.len {
-        let ch = src[i];
-        if ch == '"' || ch == '\\' || ch < 0x20 {
-            return i;
-        }
-        i += 1;
-    }
-    return src.len;
+    let rel = find_json_escape(src[start..src.len]);
+    return if rel >= 0 { start + rel } else { src.len };
 }
 
 // Parses a JSON string starting at src[pos] == '"'.

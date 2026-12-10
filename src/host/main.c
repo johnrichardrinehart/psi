@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "psi/goose_bridge.h"
 #include "psi/runtime.h"
@@ -57,13 +58,13 @@ int main(int argc, char **argv) {
     __typeof__(psi_gs_cli_options()) gopts = psi_gs_cli_options();
     if (gopts.mode_g == PSI_CLI_MODE_HELP) {
         psi_cli_usage(prog);
-        goose_exit();
-        return 0;
+        fflush(stdout);
+        _exit(0);
     }
     if (gopts.mode_g == PSI_CLI_MODE_VERSION) {
-        fprintf(stdout, "%s\n", PSI_VERSION);
-        goose_exit();
-        return 0;
+        fputs(PSI_VERSION "\n", stdout);
+        fflush(stdout);
+        _exit(0);
     }
 
     struct psi_cli_options opts;

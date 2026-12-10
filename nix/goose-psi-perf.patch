@@ -1,0 +1,902 @@
+diff --git a/src/codegen_emit.h b/src/codegen_emit.h
+index 4f5eae47..8cd98280 100644
+--- a/src/codegen_emit.h
++++ b/src/codegen_emit.h
+@@ -1189,31 +1189,42 @@ inline void CodeGen::EmitExports() {
+                          "}\n\n");
+         }
+         Append(code, hostexport, ret, " ", sf->cname, "(", params, ") {\n"
++                     "#if !GS_FAST_EXPORTS\n"
+                      "    if (gs_entry_state != 1)\n"
+                      "        gs_export_refused(\"export fn ", sf->name, " was called by C that "
+                      "Goose code called, before it returned; only a C host may call an export, "
+                      "between its calls into Goose\");\n"
+-                     "    gs_entry_state = 2;\n");
++                     "    gs_entry_state = 2;\n"
++                     "#endif\n");
+         if (returnslice) {
+             auto value = Unique("gs_export_result");
+             Append(code, "    if (!", outlen,
+                    ") gs_panic(\"exported slice length pointer is null\");\n");
+             Append(code, "    ", CT(sp->rets[0]), " ", value, " = ", si.cname, "(", args,
+                    ");\n"
++                   "#if !GS_FAST_EXPORTS\n"
+                    "    gs_entry_state = 1;\n"
++                   "#endif\n"
+                    "    *", outlen, " = ", value, ".len;\n"
+                    "    return (const uint8_t *)", value, ".data;\n");
+         } else if (sp->rets.empty()) {
+-            Append(code, "    ", si.cname, "(", args, ");\n    gs_entry_state = 1;\n");
++            Append(code, "    ", si.cname, "(", args, ");\n"
++                   "#if !GS_FAST_EXPORTS\n"
++                   "    gs_entry_state = 1;\n"
++                   "#endif\n");
+         } else if (!outres.empty()) {
+             Append(code, "    ", CT(sp->rets[0]), " ", outres, ";\n",
+                    "    ", si.cname, "(", args, ");\n",
++                   "#if !GS_FAST_EXPORTS\n"
+                    "    gs_entry_state = 1;\n"
++                   "#endif\n"
+                    "    return ", outres, ";\n");
+         } else {
+             auto value = Unique("gs_export_result");
+             Append(code, "    ", CT(sp->rets[0]), " ", value, " = ", si.cname, "(", args, ");\n",
++                   "#if !GS_FAST_EXPORTS\n"
+                    "    gs_entry_state = 1;\n"
++                   "#endif\n"
+                    "    return ", value, ";\n");
+         }
+         Append(code, "}\n\n");
+@@ -1225,7 +1236,7 @@ inline string CodeGen::ExportHeader() {
+     // exported signatures and the type definitions spell their scalars by;
+     // a host's unit that has them already may repeat them.
+     string header = "#pragma once\n#include <stdint.h>\n"
+-                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)\n"
++                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(GS_NATURAL_SCALARS)\n"
+                     "#define GS_ALIGN1 __attribute__((aligned(1)))\n"
+                     "#else\n#define GS_ALIGN1\n#endif\n"
+                     "typedef int16_t gs_i16 GS_ALIGN1;\n"
+diff --git a/src/codegen_frames.h b/src/codegen_frames.h
+index b4cef2a9..41833882 100644
+--- a/src/codegen_frames.h
++++ b/src/codegen_frames.h
+@@ -541,7 +541,11 @@ inline string CodeGen::SigParams(FnSpec *sp, bool decls, bool er) {
+             add(cat(f.first, m));
+             Append(sets, " ", pn, ".", f.second, " = ", m, ";");
+         }
+-        if (decls) Append(paramcopies, "    ", ct, " ", pn, ";", sets, "\n");
++        if (decls) {
++            Append(paramcopies, "    ", ct, " ", pn, ";", sets);
++            if (t->kind == TY_SLICE) Append(paramcopies, " GS_ASSUME(", pn, ".len >= 0);");
++            Append(paramcopies, "\n");
++        }
+     };
+     for (size_t i = 0; i < sp->params.size(); i++) {
+         auto vd = sp->params[i];
+diff --git a/src/runtime/runtime.h b/src/runtime/runtime.h
+index 40c7b8fa..20714533 100644
+--- a/src/runtime/runtime.h
++++ b/src/runtime/runtime.h
+@@ -64,7 +64,7 @@
+    pointee type, even after taking a packed member's address. MSVC and
+    TinyCC already permit these accesses on the supported targets. The
+    aliases keep the underlying C types and their calling conventions. */
+-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
++#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(GS_NATURAL_SCALARS)
+ #define GS_ALIGN1 __attribute__((aligned(1)))
+ #else
+ #define GS_ALIGN1
+@@ -107,6 +107,25 @@ typedef double gs_f64 GS_ALIGN1;
+ #ifndef GS_DEBUG
+ #define GS_DEBUG 0          /* 1: overflow, `as` range, and tag checks (§9.3). */
+ #endif
++#ifndef GS_FAST_STARTUP
++#define GS_FAST_STARTUP 0   /* 1: single-VMA batched stack reservation, skip /proc/self/maps. */
++#endif
++#ifndef GS_FAST_EXPORTS
++#define GS_FAST_EXPORTS 0   /* 1: omit per-call gs_entry_state guard/toggle on export fns. */
++#endif
++#ifndef GS_NSW_ARITH
++#define GS_NSW_ARITH 0      /* 1: signed non-wrapping release i64 add/sub for LLVM loop opt. */
++#endif
++
++#if defined(__clang__)
++#define GS_ASSUME(c) __builtin_assume(c)
++#elif defined(__GNUC__) && !defined(__TINYC__)
++#define GS_ASSUME(c) do { if (!(c)) __builtin_unreachable(); } while (0)
++#elif defined(_MSC_VER)
++#define GS_ASSUME(c) __assume(c)
++#else
++#define GS_ASSUME(c) ((void)0)
++#endif
+ 
+ /* Configuration; all overridable from the compile command line. */
+ /* The most data stacks the compiler lets one thread program use at once:
+@@ -720,8 +739,13 @@ static uint64_t gs_shr_u64(uint64_t a, int64_t n) { return a >> (n & 63); }
+ #define gs_shl_u32(a, n) ((uint32_t)((uint64_t)(a) << ((n) & 31)))
+ #define gs_shr_u32(a, n) ((uint32_t)((uint64_t)(a) >> ((n) & 31)))
+ 
++#if GS_NSW_ARITH
++#define gs_add_i64(a, b, f, l) ((int64_t)(a) + (int64_t)(b))
++#define gs_sub_i64(a, b, f, l) ((int64_t)(a) - (int64_t)(b))
++#else
+ #define gs_add_i64(a, b, f, l) ((int64_t)((uint64_t)(a) + (uint64_t)(b)))
+ #define gs_sub_i64(a, b, f, l) ((int64_t)((uint64_t)(a) - (uint64_t)(b)))
++#endif
+ #define gs_mul_i64(a, b, f, l) ((int64_t)((uint64_t)(a) * (uint64_t)(b)))
+ #define gs_neg_i64(a, f, l)    ((int64_t)(0u - (uint64_t)(a)))
+ #define gs_shl_i64(a, n) ((int64_t)((uint64_t)(a) << ((n) & 63)))
+@@ -1311,3 +1335,7 @@ GS_API void gs_out_bytes(const uint8_t *p, int64_t len);
+ GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
+ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
+                             const void *b);
++GS_API int64_t gs_scan_find_byte(const uint8_t *p, int64_t n, uint8_t b);
++GS_API int64_t gs_scan_count_byte(const uint8_t *p, int64_t n, uint8_t b);
++GS_API int64_t gs_scan_json_escape(const uint8_t *p, int64_t n);
++GS_API int64_t gs_scan_vt_special(const uint8_t *p, int64_t n);
+diff --git a/src/runtime/runtime_ext.h b/src/runtime/runtime_ext.h
+index 77aef9ab..d657d791 100644
+--- a/src/runtime/runtime_ext.h
++++ b/src/runtime/runtime_ext.h
+@@ -42,6 +42,20 @@ static uint8_t gs_ffi_bytes(uint64_t p, int64_t n, gs_rref out) {
+     gs_bld_append(out, (const void *)(uintptr_t)p, n);
+     return 1;
+ }
++/* Zero-copy borrowed byte view of C memory (lifetime managed by C host). */
++static sl_u8 gs_ffi_view_bytes(uint64_t p, int64_t n) {
++    sl_u8 s;
++    s.data = (uint8_t *)(uintptr_t)p;
++    s.len = (p && n > 0) ? n : 0;
++    return s;
++}
++static sl_u8 gs_ffi_view_cstr(uint64_t p) {
++    sl_u8 s;
++    const char *c = (const char *)(uintptr_t)p;
++    s.data = (uint8_t *)c;
++    s.len = c ? (int64_t)strlen(c) : 0;
++    return s;
++}
+ 
+ /* math's sqrt (stdlib/math.goose). Goose has no errno, and C's sqrt has to
+    set it for a negative argument: clang and gcc then guard the square root
+@@ -208,6 +222,20 @@ static int64_t gs_find_any(sl_u8 s, const void *set) { return gs_scan_any(s.data
+ static int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
+     return gs_scan_pair(s.data, s.len, a, d, b);
+ }
++static int64_t gs_find_byte(sl_u8 s, uint8_t b) { return gs_scan_find_byte(s.data, s.len, b); }
++static int64_t gs_count_byte(sl_u8 s, uint8_t b) { return gs_scan_count_byte(s.data, s.len, b); }
++static int64_t gs_find_json_escape(sl_u8 s) { return gs_scan_json_escape(s.data, s.len); }
++static int64_t gs_find_vt_special(sl_u8 s) { return gs_scan_vt_special(s.data, s.len); }
++static void gs_append_i64(int64_t v, gs_rref out) {
++    int64_t n = gs_fmt_i64(out.stk->top, v);
++    out.stk->top += n;
++    out.hdr->len += n;
++}
++static void gs_append_f64(double v, gs_rref out) {
++    int64_t n = gs_fmt_f64(out.stk->top, v);
++    out.stk->top += n;
++    out.hdr->len += n;
++}
+ 
+ /* std's popcount, clz and ctz (64 for zero): the instruction where the C
+    compiler has one, and counting under TinyCC. MSVC's popcount is an
+diff --git a/src/runtime/runtime_impl.h b/src/runtime/runtime_impl.h
+index 53dde9ab..8071c013 100644
+--- a/src/runtime/runtime_impl.h
++++ b/src/runtime/runtime_impl.h
+@@ -292,11 +292,40 @@ GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
+ }
+ 
+ /* The calling thread program's registry, empty, as it starts. */
++static uint8_t *gs_os_batch_reserve(size_t total, size_t gap);
++static void gs_os_batch_release(uint8_t *base, size_t total);
++#if GS_FAST_STARTUP && !defined(_WIN32)
++static GS_TLS uint8_t *gs_batch_base;
++static GS_TLS size_t gs_batch_size;
++static GS_TLS size_t gs_batch_stride;
++static GS_TLS size_t gs_batch_usable;
++static GS_TLS long gs_batch_cap;
++#endif
+ static void gs_regions_begin(int64_t capacity) {
+     gs_regions_cap = (long)capacity;
+     gs_regions = (gs_region *)calloc((size_t)(capacity > 0 ? capacity : 1), sizeof(gs_region));
+     if (!gs_regions) gs_panic("out of memory allocating the data stack registry");
+     gs_nregions = 0;
++#if GS_FAST_STARTUP && !defined(_WIN32)
++    gs_batch_base = NULL;
++    gs_batch_size = 0;
++    gs_batch_stride = 0;
++    gs_batch_usable = 0;
++    gs_batch_cap = 0;
++    if (capacity > 0) {
++        size_t usable = gs_region_usable;
++        size_t stride = usable + gs_region_gap;
++        size_t total = (size_t)capacity * stride;
++        uint8_t *p = gs_os_batch_reserve(total, gs_region_gap);
++        if (p) {
++            gs_batch_base = p;
++            gs_batch_size = total;
++            gs_batch_stride = stride;
++            gs_batch_usable = usable;
++            gs_batch_cap = (long)capacity;
++        }
++    }
++#endif
+ }
+ 
+ static void gs_release_region(const gs_region *r);
+@@ -304,6 +333,19 @@ static void gs_native_stack_free(void);
+ 
+ /* Unregister before unmapping, then drop the registry. */
+ GS_API void gs_release_regions(void) {
++#if GS_FAST_STARTUP && !defined(_WIN32)
++    if (gs_batch_base) {
++        gs_nregions = 0;
++        gs_os_batch_release(gs_batch_base, gs_batch_size);
++        gs_batch_base = NULL;
++        gs_batch_size = 0;
++        gs_batch_cap = 0;
++        free(gs_regions);
++        gs_regions = NULL;
++        gs_native_stack_free();
++        return;
++    }
++#endif
+     while (gs_nregions) {
+         long i = gs_nregions - 1;
+         gs_region r = gs_regions[i];
+@@ -419,6 +461,14 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+     return (uint8_t *)VirtualAlloc(0, size, MEM_RESERVE, PAGE_READWRITE);
+ }
+ 
++static uint8_t *gs_os_batch_reserve(size_t total, size_t gap) {
++    (void)total; (void)gap;
++    return NULL;
++}
++static void gs_os_batch_release(uint8_t *base, size_t total) {
++    (void)base; (void)total;
++}
++
+ static void gs_release_region(const gs_region *r) {
+     if (!VirtualFree(r->base, 0, MEM_RELEASE))
+         gs_panic("cannot release data stack address space");
+@@ -508,6 +558,9 @@ static size_t gs_os_page_size(void) {
+ 
+ static void gs_regions_init(void) {
+     gs_page_size = gs_os_page_size();
++#if GS_FAST_STARTUP
++    return;
++#endif
+     struct sigaction sa;
+     memset(&sa, 0, sizeof(sa));
+     sa.sa_sigaction = gs_fault_handler;
+@@ -537,6 +590,9 @@ static size_t gs_sigstack_size(void) {
+    the fault handler, unless the thread has one (ASan gives every thread its
+    own), and the bounds of the thread's stack. */
+ static void gs_native_stack_init(void) {
++#if GS_FAST_STARTUP
++    return;
++#endif
+     stack_t ss;
+     uintptr_t lo = 0, hi = 0;
+     if (!sigaltstack(NULL, &ss) && (ss.ss_flags & SS_DISABLE)) {
+@@ -604,6 +660,27 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+     return (uint8_t *)p;
+ }
+ 
++static uint8_t *gs_os_batch_reserve(size_t total, size_t gap) {
++    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANONYMOUS
++                   #ifdef MAP_NORESERVE
++                       | MAP_NORESERVE
++                   #endif
++                   , -1, 0);
++    if (p == MAP_FAILED) return NULL;
++    #ifdef MADV_NOHUGEPAGE
++        madvise(p, total, MADV_NOHUGEPAGE);
++    #endif
++    if (gap > 0 && gap < total) {
++        mprotect((uint8_t *)p + total - gap, gap, PROT_NONE);
++    }
++    return (uint8_t *)p;
++}
++
++static void gs_os_batch_release(uint8_t *base, size_t total) {
++    if (base) munmap(base, total);
++}
++
+ static void gs_release_region(const gs_region *r) {
+     if (munmap(r->base, r->size)) gs_panic("cannot release data stack address space");
+ }
+@@ -659,6 +736,21 @@ static GS_NORETURN void gs_end(int code) {
+ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
+     if (gs_nregions >= gs_regions_cap)
+         gs_panic("too many data stack regions");
++    long i = gs_nregions;
++#if GS_FAST_STARTUP && !defined(_WIN32)
++    if (gs_batch_base && i < gs_batch_cap) {
++        uint8_t *p = gs_batch_base + (size_t)i * gs_batch_stride;
++        gs_regions[i].base = p;
++        gs_regions[i].usable = gs_batch_usable;
++        gs_regions[i].size = gs_batch_stride;
++        gs_regions[i].stack = stack;
++        gs_regions[i].committed = p;
++        gs_nregions = i + 1;
++        long colors = 4096 / 64;
++        size_t pad = (size_t)(i % colors) * 64;
++        return p + pad;
++    }
++#endif
+     size_t usable = gs_region_usable;
+     uint8_t *p;
+     for (;;) {
+@@ -669,7 +761,6 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
+         usable -= usable % gs_region_page;
+         gs_region_usable = usable;
+     }
+-    long i = gs_nregions;
+     gs_regions[i].base = p;
+     gs_regions[i].usable = usable;
+     gs_regions[i].size = usable + gs_region_gap;
+@@ -1603,6 +1694,122 @@ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t
+     return gs_scan_pair_bytes(p, np, sa, d, sb);
+ }
+ 
++GS_API int64_t gs_scan_find_byte(const uint8_t *p, int64_t n, uint8_t b) {
++    if (n <= 0) return -1;
++    const void *hit = memchr(p, (int)b, (size_t)n);
++    return hit ? (int64_t)((const uint8_t *)hit - p) : -1;
++}
++
++GS_API int64_t gs_scan_count_byte(const uint8_t *p, int64_t n, uint8_t b) {
++    if (n <= 0) return 0;
++    int64_t total = 0;
++    int64_t i = 0;
++#ifdef GS_SCAN_NEON
++    uint8x16_t needle = vdupq_n_u8(b);
++    while (i + 64 <= n) {
++        uint8x16_t acc0 = vdupq_n_u8(0);
++        uint8x16_t acc1 = vdupq_n_u8(0);
++        int64_t chunks = (n - i) / 64;
++        if (chunks > 127) chunks = 127;
++        for (int64_t c = 0; c < chunks; c++, i += 64) {
++            uint8x16_t m0 = vceqq_u8(vld1q_u8(p + i), needle);
++            uint8x16_t m1 = vceqq_u8(vld1q_u8(p + i + 16), needle);
++            uint8x16_t m2 = vceqq_u8(vld1q_u8(p + i + 32), needle);
++            uint8x16_t m3 = vceqq_u8(vld1q_u8(p + i + 48), needle);
++            acc0 = vsubq_u8(acc0, vaddq_u8(m0, m1));
++            acc1 = vsubq_u8(acc1, vaddq_u8(m2, m3));
++        }
++        total += (int64_t)vaddlvq_u8(acc0) + (int64_t)vaddlvq_u8(acc1);
++    }
++    while (i + 16 <= n) {
++        uint8x16_t m = vceqq_u8(vld1q_u8(p + i), needle);
++        total += (int64_t)vaddlvq_u8(vsubq_u8(vdupq_n_u8(0), m));
++        i += 16;
++    }
++#elif defined(GS_SCAN_SSE2)
++    __m128i needle = _mm_set1_epi8((char)b);
++    __m128i zero = _mm_setzero_si128();
++    while (i + 16 <= n) {
++        __m128i m = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i)), needle);
++        __m128i ones = _mm_sub_epi8(zero, m);
++        __m128i sad = _mm_sad_epu8(ones, zero);
++        total += _mm_cvtsi128_si32(sad) + _mm_cvtsi128_si32(_mm_srli_si128(sad, 8));
++        i += 16;
++    }
++#endif
++    for (; i < n; i++) {
++        total += (p[i] == b);
++    }
++    return total;
++}
++
++GS_API int64_t gs_scan_json_escape(const uint8_t *p, int64_t n) {
++    if (n <= 0) return -1;
++    int64_t i = 0;
++#ifdef GS_SCAN_NEON
++    uint8x16_t v_ctrl = vdupq_n_u8(0x20);
++    uint8x16_t v_quot = vdupq_n_u8('"');
++    uint8x16_t v_bsl  = vdupq_n_u8('\\');
++    for (; i + 16 <= n; i += 16) {
++        uint8x16_t v = vld1q_u8(p + i);
++        uint8x16_t m = vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)),
++                                vceqq_u8(v, v_bsl));
++        gs_bmask k = GS_BMASK(m);
++        if (k) return i + GS_BMASK_FIRST(k);
++    }
++#elif defined(GS_SCAN_SSE2)
++    __m128i v_bias = _mm_set1_epi8((char)-128);
++    __m128i v_ctrl = _mm_set1_epi8((char)(0x20 - 128));
++    __m128i v_quot = _mm_set1_epi8('"');
++    __m128i v_bsl  = _mm_set1_epi8('\\');
++    for (; i + 16 <= n; i += 16) {
++        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
++        __m128i m = _mm_or_si128(
++            _mm_or_si128(_mm_cmplt_epi8(_mm_xor_si128(v, v_bias), v_ctrl),
++                         _mm_cmpeq_epi8(v, v_quot)),
++            _mm_cmpeq_epi8(v, v_bsl));
++        unsigned k = (unsigned)_mm_movemask_epi8(m);
++        if (k) return i + gs_ctz32(k);
++    }
++#endif
++    for (; i < n; i++) {
++        uint8_t c = p[i];
++        if (c < 0x20 || c == '"' || c == '\\') return i;
++    }
++    return -1;
++}
++
++GS_API int64_t gs_scan_vt_special(const uint8_t *p, int64_t n) {
++    if (n <= 0) return -1;
++    int64_t i = 0;
++#ifdef GS_SCAN_NEON
++    uint8x16_t v_lo = vdupq_n_u8(0x20);
++    uint8x16_t v_hi = vdupq_n_u8(0x7f);
++    for (; i + 16 <= n; i += 16) {
++        uint8x16_t v = vld1q_u8(p + i);
++        uint8x16_t m = vorrq_u8(vcltq_u8(v, v_lo), vcgeq_u8(v, v_hi));
++        gs_bmask k = GS_BMASK(m);
++        if (k) return i + GS_BMASK_FIRST(k);
++    }
++#elif defined(GS_SCAN_SSE2)
++    __m128i v_sub = _mm_set1_epi8((char)(0x20 + 128));
++    __m128i v_lim = _mm_set1_epi8((char)(0x5f - 128));
++    for (; i + 16 <= n; i += 16) {
++        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
++        /* Printable ASCII 0x20..0x7e maps under (v - 0x20) to 0..0x5e; >= 0x5f is special. */
++        __m128i shifted = _mm_sub_epi8(v, v_sub);
++        __m128i m = _mm_or_si128(_mm_cmpgt_epi8(shifted, v_lim), _mm_cmpeq_epi8(shifted, v_lim));
++        unsigned k = (unsigned)_mm_movemask_epi8(m);
++        if (k) return i + gs_ctz32(k);
++    }
++#endif
++    for (; i < n; i++) {
++        uint8_t c = p[i];
++        if (c < 0x20 || c >= 0x7f) return i;
++    }
++    return -1;
++}
++
+ /* The 64 MB of CMakeLists.txt's goose_main_stack. Linux does not reserve the
+    main thread's stack at link time: it grows until the soft RLIMIT_STACK,
+    often 8 MB where the process was started. This raises it for an executable
+diff --git a/src/runtime_inline.h b/src/runtime_inline.h
+index 27a3d85b..1c1f5e72 100644
+--- a/src/runtime_inline.h
++++ b/src/runtime_inline.h
+@@ -83,7 +83,7 @@ R"GSRT(/* Goose values can start at any byte, including scalars reached through
+    pointee type, even after taking a packed member's address. MSVC and
+    TinyCC already permit these accesses on the supported targets. The
+    aliases keep the underlying C types and their calling conventions. */
+-#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
++#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__) && !defined(GS_NATURAL_SCALARS)
+ #define GS_ALIGN1 __attribute__((aligned(1)))
+ #else
+ #define GS_ALIGN1
+@@ -129,6 +129,26 @@ R"GSRT(#ifndef GS_NEED_THREADS
+ #ifndef GS_DEBUG
+ #define GS_DEBUG 0          /* 1: overflow, `as` range, and tag checks (§9.3). */
+ #endif
++#ifndef GS_FAST_STARTUP
++#define GS_FAST_STARTUP 0   /* 1: single-VMA batched stack reservation, skip /proc/self/maps. */
++#endif
++#ifndef GS_FAST_EXPORTS
++#define GS_FAST_EXPORTS 0   /* 1: omit per-call gs_entry_state guard/toggle on export fns. */
++#endif
++#ifndef GS_NSW_ARITH
++#define GS_NSW_ARITH 0      /* 1: signed non-wrapping release i64 add/sub for LLVM loop opt. */
++#endif
++
++)GSRT"
++R"GSRT(#if defined(__clang__)
++#define GS_ASSUME(c) __builtin_assume(c)
++#elif defined(__GNUC__) && !defined(__TINYC__)
++#define GS_ASSUME(c) do { if (!(c)) __builtin_unreachable(); } while (0)
++#elif defined(_MSC_VER)
++#define GS_ASSUME(c) __assume(c)
++#else
++#define GS_ASSUME(c) ((void)0)
++#endif
+ 
+ )GSRT"
+ R"GSRT(/* Configuration; all overridable from the compile command line. */
+@@ -787,8 +807,13 @@ R"GSRT(#define gs_add_u32(a, b) ((uint32_t)((uint32_t)(a) + (uint32_t)(b)))
+ #define gs_shr_u32(a, n) ((uint32_t)((uint64_t)(a) >> ((n) & 31)))
+ 
+ )GSRT"
+-R"GSRT(#define gs_add_i64(a, b, f, l) ((int64_t)((uint64_t)(a) + (uint64_t)(b)))
++R"GSRT(#if GS_NSW_ARITH
++#define gs_add_i64(a, b, f, l) ((int64_t)(a) + (int64_t)(b))
++#define gs_sub_i64(a, b, f, l) ((int64_t)(a) - (int64_t)(b))
++#else
++#define gs_add_i64(a, b, f, l) ((int64_t)((uint64_t)(a) + (uint64_t)(b)))
+ #define gs_sub_i64(a, b, f, l) ((int64_t)((uint64_t)(a) - (uint64_t)(b)))
++#endif
+ #define gs_mul_i64(a, b, f, l) ((int64_t)((uint64_t)(a) * (uint64_t)(b)))
+ #define gs_neg_i64(a, f, l)    ((int64_t)(0u - (uint64_t)(a)))
+ #define gs_shl_i64(a, n) ((int64_t)((uint64_t)(a) << ((n) & 63)))
+@@ -1440,6 +1465,10 @@ R"GSRT(/* Byte search behind std's find_any and find_pair (runtime_impl.h): the
+ GS_API int64_t gs_scan_any(const uint8_t *p, int64_t n, const void *set);
+ GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, int64_t d,
+                             const void *b);
++GS_API int64_t gs_scan_find_byte(const uint8_t *p, int64_t n, uint8_t b);
++GS_API int64_t gs_scan_count_byte(const uint8_t *p, int64_t n, uint8_t b);
++GS_API int64_t gs_scan_json_escape(const uint8_t *p, int64_t n);
++GS_API int64_t gs_scan_vt_special(const uint8_t *p, int64_t n);
+ )GSRT"
+     ) },
+     { "runtime_impl.h", string_view(
+@@ -1764,11 +1793,40 @@ R"GSRT(GS_API GS_NORETURN void gs_stack_overflow(const void *at) {
+ 
+ )GSRT"
+ R"GSRT(/* The calling thread program's registry, empty, as it starts. */
++static uint8_t *gs_os_batch_reserve(size_t total, size_t gap);
++static void gs_os_batch_release(uint8_t *base, size_t total);
++#if GS_FAST_STARTUP && !defined(_WIN32)
++static GS_TLS uint8_t *gs_batch_base;
++static GS_TLS size_t gs_batch_size;
++static GS_TLS size_t gs_batch_stride;
++static GS_TLS size_t gs_batch_usable;
++static GS_TLS long gs_batch_cap;
++#endif
+ static void gs_regions_begin(int64_t capacity) {
+     gs_regions_cap = (long)capacity;
+     gs_regions = (gs_region *)calloc((size_t)(capacity > 0 ? capacity : 1), sizeof(gs_region));
+     if (!gs_regions) gs_panic("out of memory allocating the data stack registry");
+     gs_nregions = 0;
++#if GS_FAST_STARTUP && !defined(_WIN32)
++    gs_batch_base = NULL;
++    gs_batch_size = 0;
++    gs_batch_stride = 0;
++    gs_batch_usable = 0;
++    gs_batch_cap = 0;
++    if (capacity > 0) {
++        size_t usable = gs_region_usable;
++        size_t stride = usable + gs_region_gap;
++        size_t total = (size_t)capacity * stride;
++        uint8_t *p = gs_os_batch_reserve(total, gs_region_gap);
++        if (p) {
++            gs_batch_base = p;
++            gs_batch_size = total;
++            gs_batch_stride = stride;
++            gs_batch_usable = usable;
++            gs_batch_cap = (long)capacity;
++        }
++    }
++#endif
+ }
+ 
+ )GSRT"
+@@ -1778,6 +1836,19 @@ static void gs_native_stack_free(void);
+ )GSRT"
+ R"GSRT(/* Unregister before unmapping, then drop the registry. */
+ GS_API void gs_release_regions(void) {
++#if GS_FAST_STARTUP && !defined(_WIN32)
++    if (gs_batch_base) {
++        gs_nregions = 0;
++        gs_os_batch_release(gs_batch_base, gs_batch_size);
++        gs_batch_base = NULL;
++        gs_batch_size = 0;
++        gs_batch_cap = 0;
++        free(gs_regions);
++        gs_regions = NULL;
++        gs_native_stack_free();
++        return;
++    }
++#endif
+     while (gs_nregions) {
+         long i = gs_nregions - 1;
+         gs_region r = gs_regions[i];
+@@ -1902,6 +1973,15 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+     return (uint8_t *)VirtualAlloc(0, size, MEM_RESERVE, PAGE_READWRITE);
+ }
+ 
++)GSRT"
++R"GSRT(static uint8_t *gs_os_batch_reserve(size_t total, size_t gap) {
++    (void)total; (void)gap;
++    return NULL;
++}
++static void gs_os_batch_release(uint8_t *base, size_t total) {
++    (void)base; (void)total;
++}
++
+ )GSRT"
+ R"GSRT(static void gs_release_region(const gs_region *r) {
+     if (!VirtualFree(r->base, 0, MEM_RELEASE))
+@@ -2001,6 +2081,9 @@ static size_t gs_os_page_size(void) {
+ )GSRT"
+ R"GSRT(static void gs_regions_init(void) {
+     gs_page_size = gs_os_page_size();
++#if GS_FAST_STARTUP
++    return;
++#endif
+     struct sigaction sa;
+     memset(&sa, 0, sizeof(sa));
+     sa.sa_sigaction = gs_fault_handler;
+@@ -2033,6 +2116,9 @@ R"GSRT(/* Run by each thread program's thread as it starts: an alternate stack f
+    the fault handler, unless the thread has one (ASan gives every thread its
+    own), and the bounds of the thread's stack. */
+ static void gs_native_stack_init(void) {
++#if GS_FAST_STARTUP
++    return;
++#endif
+     stack_t ss;
+     uintptr_t lo = 0, hi = 0;
+     if (!sigaltstack(NULL, &ss) && (ss.ss_flags & SS_DISABLE)) {
+@@ -2102,6 +2188,29 @@ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+     return (uint8_t *)p;
+ }
+ 
++)GSRT"
++R"GSRT(static uint8_t *gs_os_batch_reserve(size_t total, size_t gap) {
++    void *p = mmap(NULL, total, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANONYMOUS
++                   #ifdef MAP_NORESERVE
++                       | MAP_NORESERVE
++                   #endif
++                   , -1, 0);
++    if (p == MAP_FAILED) return NULL;
++    #ifdef MADV_NOHUGEPAGE
++        madvise(p, total, MADV_NOHUGEPAGE);
++    #endif
++    if (gap > 0 && gap < total) {
++        mprotect((uint8_t *)p + total - gap, gap, PROT_NONE);
++    }
++    return (uint8_t *)p;
++}
++
++)GSRT"
++R"GSRT(static void gs_os_batch_release(uint8_t *base, size_t total) {
++    if (base) munmap(base, total);
++}
++
+ )GSRT"
+ R"GSRT(static void gs_release_region(const gs_region *r) {
+     if (munmap(r->base, r->size)) gs_panic("cannot release data stack address space");
+@@ -2164,6 +2273,21 @@ R"GSRT(/* A region of the size new ones currently get. Where the platform refuse
+ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
+     if (gs_nregions >= gs_regions_cap)
+         gs_panic("too many data stack regions");
++    long i = gs_nregions;
++#if GS_FAST_STARTUP && !defined(_WIN32)
++    if (gs_batch_base && i < gs_batch_cap) {
++        uint8_t *p = gs_batch_base + (size_t)i * gs_batch_stride;
++        gs_regions[i].base = p;
++        gs_regions[i].usable = gs_batch_usable;
++        gs_regions[i].size = gs_batch_stride;
++        gs_regions[i].stack = stack;
++        gs_regions[i].committed = p;
++        gs_nregions = i + 1;
++        long colors = 4096 / 64;
++        size_t pad = (size_t)(i % colors) * 64;
++        return p + pad;
++    }
++#endif
+     size_t usable = gs_region_usable;
+     uint8_t *p;
+     for (;;) {
+@@ -2174,7 +2298,6 @@ GS_API uint8_t *gs_reserve_region(gs_stack *stack) {
+         usable -= usable % gs_region_page;
+         gs_region_usable = usable;
+     }
+-    long i = gs_nregions;
+     gs_regions[i].base = p;
+     gs_regions[i].usable = usable;
+     gs_regions[i].size = usable + gs_region_gap;
+@@ -3177,6 +3300,126 @@ R"GSRT(GS_API int64_t gs_scan_pair(const uint8_t *p, int64_t n, const void *a, i
+     return gs_scan_pair_bytes(p, np, sa, d, sb);
+ }
+ 
++)GSRT"
++R"GSRT(GS_API int64_t gs_scan_find_byte(const uint8_t *p, int64_t n, uint8_t b) {
++    if (n <= 0) return -1;
++    const void *hit = memchr(p, (int)b, (size_t)n);
++    return hit ? (int64_t)((const uint8_t *)hit - p) : -1;
++}
++
++)GSRT"
++R"GSRT(GS_API int64_t gs_scan_count_byte(const uint8_t *p, int64_t n, uint8_t b) {
++    if (n <= 0) return 0;
++    int64_t total = 0;
++    int64_t i = 0;
++#ifdef GS_SCAN_NEON
++    uint8x16_t needle = vdupq_n_u8(b);
++    while (i + 64 <= n) {
++        uint8x16_t acc0 = vdupq_n_u8(0);
++        uint8x16_t acc1 = vdupq_n_u8(0);
++        int64_t chunks = (n - i) / 64;
++        if (chunks > 127) chunks = 127;
++        for (int64_t c = 0; c < chunks; c++, i += 64) {
++            uint8x16_t m0 = vceqq_u8(vld1q_u8(p + i), needle);
++            uint8x16_t m1 = vceqq_u8(vld1q_u8(p + i + 16), needle);
++            uint8x16_t m2 = vceqq_u8(vld1q_u8(p + i + 32), needle);
++            uint8x16_t m3 = vceqq_u8(vld1q_u8(p + i + 48), needle);
++            acc0 = vsubq_u8(acc0, vaddq_u8(m0, m1));
++            acc1 = vsubq_u8(acc1, vaddq_u8(m2, m3));
++        }
++        total += (int64_t)vaddlvq_u8(acc0) + (int64_t)vaddlvq_u8(acc1);
++    }
++    while (i + 16 <= n) {
++        uint8x16_t m = vceqq_u8(vld1q_u8(p + i), needle);
++        total += (int64_t)vaddlvq_u8(vsubq_u8(vdupq_n_u8(0), m));
++        i += 16;
++    }
++#elif defined(GS_SCAN_SSE2)
++    __m128i needle = _mm_set1_epi8((char)b);
++    __m128i zero = _mm_setzero_si128();
++    while (i + 16 <= n) {
++        __m128i m = _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i *)(p + i)), needle);
++        __m128i ones = _mm_sub_epi8(zero, m);
++        __m128i sad = _mm_sad_epu8(ones, zero);
++        total += _mm_cvtsi128_si32(sad) + _mm_cvtsi128_si32(_mm_srli_si128(sad, 8));
++        i += 16;
++    }
++#endif
++    for (; i < n; i++) {
++        total += (p[i] == b);
++    }
++    return total;
++}
++
++)GSRT"
++R"GSRT(GS_API int64_t gs_scan_json_escape(const uint8_t *p, int64_t n) {
++    if (n <= 0) return -1;
++    int64_t i = 0;
++#ifdef GS_SCAN_NEON
++    uint8x16_t v_ctrl = vdupq_n_u8(0x20);
++    uint8x16_t v_quot = vdupq_n_u8('"');
++    uint8x16_t v_bsl  = vdupq_n_u8('\\');
++    for (; i + 16 <= n; i += 16) {
++        uint8x16_t v = vld1q_u8(p + i);
++        uint8x16_t m = vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)),
++                                vceqq_u8(v, v_bsl));
++        gs_bmask k = GS_BMASK(m);
++        if (k) return i + GS_BMASK_FIRST(k);
++    }
++#elif defined(GS_SCAN_SSE2)
++    __m128i v_bias = _mm_set1_epi8((char)-128);
++    __m128i v_ctrl = _mm_set1_epi8((char)(0x20 - 128));
++    __m128i v_quot = _mm_set1_epi8('"');
++    __m128i v_bsl  = _mm_set1_epi8('\\');
++    for (; i + 16 <= n; i += 16) {
++        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
++        __m128i m = _mm_or_si128(
++            _mm_or_si128(_mm_cmplt_epi8(_mm_xor_si128(v, v_bias), v_ctrl),
++                         _mm_cmpeq_epi8(v, v_quot)),
++            _mm_cmpeq_epi8(v, v_bsl));
++        unsigned k = (unsigned)_mm_movemask_epi8(m);
++        if (k) return i + gs_ctz32(k);
++    }
++#endif
++    for (; i < n; i++) {
++        uint8_t c = p[i];
++        if (c < 0x20 || c == '"' || c == '\\') return i;
++    }
++    return -1;
++}
++
++)GSRT"
++R"GSRT(GS_API int64_t gs_scan_vt_special(const uint8_t *p, int64_t n) {
++    if (n <= 0) return -1;
++    int64_t i = 0;
++#ifdef GS_SCAN_NEON
++    uint8x16_t v_lo = vdupq_n_u8(0x20);
++    uint8x16_t v_hi = vdupq_n_u8(0x7f);
++    for (; i + 16 <= n; i += 16) {
++        uint8x16_t v = vld1q_u8(p + i);
++        uint8x16_t m = vorrq_u8(vcltq_u8(v, v_lo), vcgeq_u8(v, v_hi));
++        gs_bmask k = GS_BMASK(m);
++        if (k) return i + GS_BMASK_FIRST(k);
++    }
++#elif defined(GS_SCAN_SSE2)
++    __m128i v_sub = _mm_set1_epi8((char)(0x20 + 128));
++    __m128i v_lim = _mm_set1_epi8((char)(0x5f - 128));
++    for (; i + 16 <= n; i += 16) {
++        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
++        /* Printable ASCII 0x20..0x7e maps under (v - 0x20) to 0..0x5e; >= 0x5f is special. */
++        __m128i shifted = _mm_sub_epi8(v, v_sub);
++        __m128i m = _mm_or_si128(_mm_cmpgt_epi8(shifted, v_lim), _mm_cmpeq_epi8(shifted, v_lim));
++        unsigned k = (unsigned)_mm_movemask_epi8(m);
++        if (k) return i + gs_ctz32(k);
++    }
++#endif
++    for (; i < n; i++) {
++        uint8_t c = p[i];
++        if (c < 0x20 || c >= 0x7f) return i;
++    }
++    return -1;
++}
++
+ )GSRT"
+ R"GSRT(/* The 64 MB of CMakeLists.txt's goose_main_stack. Linux does not reserve the
+    main thread's stack at link time: it grows until the soft RLIMIT_STACK,
+@@ -4152,6 +4395,20 @@ static uint8_t gs_ffi_bytes(uint64_t p, int64_t n, gs_rref out) {
+     gs_bld_append(out, (const void *)(uintptr_t)p, n);
+     return 1;
+ }
++/* Zero-copy borrowed byte view of C memory (lifetime managed by C host). */
++static sl_u8 gs_ffi_view_bytes(uint64_t p, int64_t n) {
++    sl_u8 s;
++    s.data = (uint8_t *)(uintptr_t)p;
++    s.len = (p && n > 0) ? n : 0;
++    return s;
++}
++static sl_u8 gs_ffi_view_cstr(uint64_t p) {
++    sl_u8 s;
++    const char *c = (const char *)(uintptr_t)p;
++    s.data = (uint8_t *)c;
++    s.len = c ? (int64_t)strlen(c) : 0;
++    return s;
++}
+ 
+ )GSRT"
+ R"GSRT(/* math's sqrt (stdlib/math.goose). Goose has no errno, and C's sqrt has to
+@@ -4323,6 +4580,20 @@ static int64_t gs_find_any(sl_u8 s, const void *set) { return gs_scan_any(s.data
+ static int64_t gs_find_pair(sl_u8 s, const void *a, int64_t d, const void *b) {
+     return gs_scan_pair(s.data, s.len, a, d, b);
+ }
++static int64_t gs_find_byte(sl_u8 s, uint8_t b) { return gs_scan_find_byte(s.data, s.len, b); }
++static int64_t gs_count_byte(sl_u8 s, uint8_t b) { return gs_scan_count_byte(s.data, s.len, b); }
++static int64_t gs_find_json_escape(sl_u8 s) { return gs_scan_json_escape(s.data, s.len); }
++static int64_t gs_find_vt_special(sl_u8 s) { return gs_scan_vt_special(s.data, s.len); }
++static void gs_append_i64(int64_t v, gs_rref out) {
++    int64_t n = gs_fmt_i64(out.stk->top, v);
++    out.stk->top += n;
++    out.hdr->len += n;
++}
++static void gs_append_f64(double v, gs_rref out) {
++    int64_t n = gs_fmt_f64(out.stk->top, v);
++    out.stk->top += n;
++    out.hdr->len += n;
++}
+ 
+ )GSRT"
+ R"GSRT(/* std's popcount, clz and ctz (64 for zero): the instruction where the C
+diff --git a/src/typecheck_calls.h b/src/typecheck_calls.h
+index eaf6103d..5c566384 100644
+--- a/src/typecheck_calls.h
++++ b/src/typecheck_calls.h
+@@ -2945,7 +2945,9 @@ inline void TypeCheck::CheckExternSpec(FnSpec *spec) {
+         ValidateType(t, sf->line, VT_LOCAL);
+         string why;
+         auto shape = ast.BorrowedOf(t);
+-        if (!ExternValueOk(shape, why) || !DylibValueOk(sf, shape, why))
++        auto ok_slice_view = sf->dylib.empty() && shape->kind == TY_SLICE && shape->cq &&
++                             IsU8(shape->sub);
++        if (!ok_slice_view && (!ExternValueOk(shape, why) || !DylibValueOk(sf, shape, why)))
+             Error(sf->line, cat("extern fn ", sf->name, " cannot return ", TypeStr(t), ": ",
+                                 why));
+         spec->rets.push_back(t);
+diff --git a/stdlib/ffi.goose b/stdlib/ffi.goose
+index d50686c0..d46e3c50 100644
+--- a/stdlib/ffi.goose
++++ b/stdlib/ffi.goose
+@@ -11,6 +11,9 @@ namespace ffi;
+ extern fn cstr(p: u64, out: u8[>..]&) -> bool = "gs_ffi_cstr";
+ // The n bytes at p. Appends nothing and returns false for a null p.
+ extern fn bytes(p: u64, n: i64, out: u8[>..]&) -> bool = "gs_ffi_bytes";
++// Zero-copy read-only byte view of C memory (caller guarantees lifetime).
++extern fn view_bytes(p: u64, n: i64) -> const u8[:] = "gs_ffi_view_bytes";
++extern fn view_cstr(p: u64) -> const u8[:] = "gs_ffi_view_cstr";
+ 
+ // The fresh-string forms: empty for a null p.
+ fn cstr(p: u64) -> u8[>..] {
+diff --git a/stdlib/std.goose b/stdlib/std.goose
+index 81e6c329..1e0a9162 100644
+--- a/stdlib/std.goose
++++ b/stdlib/std.goose
+@@ -615,6 +615,13 @@ fn byte_set(bytes: u8[:]) -> ByteSet {
+ 
+ // The first i with s[i] in the set, -1 if none.
+ extern fn find_any(s: const u8[:], set: const ByteSet&) -> i64 = "gs_find_any";
++// Fast SIMD/libc bulk byte search, counting, and direct formatting helpers.
++extern fn find_byte(s: const u8[:], b: u8) -> i64 = "gs_find_byte";
++extern fn count_byte(s: const u8[:], b: u8) -> i64 = "gs_count_byte";
++extern fn find_json_escape(s: const u8[:]) -> i64 = "gs_find_json_escape";
++extern fn find_vt_special(s: const u8[:]) -> i64 = "gs_find_vt_special";
++extern fn append_i64(v: i64, out: u8[>..]&) = "gs_append_i64";
++extern fn append_f64(v: f64, out: u8[>..]&) = "gs_append_f64";
+ 
+ // find_pair, but for its check of d.
+ extern fn byte_set_pair(s: const u8[:], a: const ByteSet&, d: i64,

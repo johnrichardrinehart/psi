@@ -9,6 +9,11 @@
 
 extern unsigned char psi_json_null_sentinel;
 
+struct psi_lua_arena;
+struct psi_lua_arena *psi_lua_arena_new(void);
+void psi_lua_arena_destroy(struct psi_lua_arena *a);
+void *psi_lua_arena_alloc(void *ud, void *ptr, size_t osize, size_t nsize);
+
 void psi_c_set_argv(int argc, char **argv);
 
 char *psi_repl_readline(const char *prompt);

@@ -14,11 +14,8 @@ let MODE_TUI:           i32 = 8;
 
 extern fn psi_c_argv_ptr(idx: i32) -> u64;
 
-fn get_argv(idx: i32, out: u8[>..]&) {
-    let p = psi_c_argv_ptr(idx);
-    if p != 0 {
-        let _ = ffi::cstr(p, out);
-    }
+fn view_argv(idx: i32) -> const u8[:] {
+    return ffi::view_cstr(psi_c_argv_ptr(idx));
 }
 
 struct Options {
@@ -40,16 +37,59 @@ struct Options {
     has_prompt_template: bool,
 }
 
-var opts:         Options;
-var payload_buf:  u8[>..];
-var boot_buf:     u8[>..];
-var session_buf:  u8[>..];
-var model_buf:    u8[>..];
-var thinking_buf: u8[>..];
-var layout_buf:   u8[>..];
-var template_buf: u8[>..];
-var err_buf:      u8[>..];
-var usage_buf:    u8[>..];
+struct Span {
+    off: i64,
+    len: i64,
+}
+
+var opts:          Options;
+var arena:         u8[>..];
+var payload_span:  Span;
+var boot_span:     Span;
+var session_span:  Span;
+var model_span:    Span;
+var thinking_span: Span;
+var layout_span:   Span;
+var template_span: Span;
+var err_span:      Span;
+var usage_span:    Span;
+
+fn store_span(s: const u8[:]) -> Span {
+    let off = arena.len;
+    arena.append(s);
+    return Span { off: off, len: s.len };
+}
+
+fn span_bytes(sp: Span) -> const u8[:] {
+    if sp.len <= 0 || sp.off < 0 || sp.off + sp.len > arena.len {
+        return "";
+    }
+    return arena[sp.off..sp.off + sp.len];
+}
+
+fn set_err2(a: const u8[:], b: const u8[:]) {
+    let off = arena.len;
+    arena.append(a);
+    arena.append(b);
+    err_span = Span { off: off, len: arena.len - off };
+}
+
+fn set_err3(a: const u8[:], b: const u8[:], c: const u8[:]) {
+    let off = arena.len;
+    arena.append(a);
+    arena.append(b);
+    arena.append(c);
+    err_span = Span { off: off, len: arena.len - off };
+}
+
+fn set_err4(a: const u8[:], b: const u8[:], c: const u8[:], d: const u8[:]) {
+    let off = arena.len;
+    arena.append(a);
+    arena.append(b);
+    arena.append(c);
+    arena.append(d);
+    err_span = Span { off: off, len: arena.len - off };
+}
 
 fn eq(a: const u8[:], b: const u8[:]) -> bool {
     if a.len != b.len {
@@ -106,11 +146,6 @@ fn parse_i64_strict(s: const u8[:]) -> i64, bool {
     return acc as! i64, true;
 }
 
-fn set_buf(dst: u8[>..]&, src: const u8[:]) {
-    dst.clear();
-    dst.append(src);
-}
-
 fn find_eq(s: const u8[:]) -> i64 {
     for i in s.len {
         if s[i] == '=' {
@@ -139,22 +174,20 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
         has_layout:          false,
         has_prompt_template: false,
     };
-    payload_buf.clear();
-    set_buf(boot_buf, default_boot);
-    session_buf.clear();
-    model_buf.clear();
-    thinking_buf.clear();
-    layout_buf.clear();
-    template_buf.clear();
-    err_buf.clear();
+    arena.clear();
+    let empty_sp = Span { off: 0, len: 0 };
+    payload_span = empty_sp;
+    boot_span = store_span(default_boot);
+    session_span = empty_sp;
+    model_span = empty_sp;
+    thinking_span = empty_sp;
+    layout_span = empty_sp;
+    template_span = empty_sp;
+    err_span = empty_sp;
+    usage_span = empty_sp;
 
-    var prog: u8[>..] = [];
-    if argc > 0 {
-        get_argv(0, prog);
-    }
-    if prog.len == 0 {
-        prog.append("psi");
-    }
+    let raw_prog = if argc > 0 { view_argv(0) } else { "" };
+    let prog = if raw_prog.len > 0 { raw_prog } else { "psi" };
 
     var seen_help = false;
     var seen_version = false;
@@ -169,19 +202,16 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
     var seen_thinking = false;
     var seen_trust = false;
     var seen_no_trust = false;
-    var print_val:      u8[>..] = [];
-    var eval_val:       u8[>..] = [];
-    var agent_val:      u8[>..] = [];
-    var thinking_val:   u8[>..] = [];
-    var max_tokens_val: i64     = 0;
-    var compact_val:    i64     = 12;
+    var print_sp = empty_sp;
+    var eval_sp = empty_sp;
+    var agent_sp = empty_sp;
+    var thinking_val_sp = empty_sp;
+    var max_tokens_val: i64 = 0;
+    var compact_val:    i64 = 12;
 
-    var arg:    u8[>..] = [];
-    var next_v: u8[>..] = [];
-    var i:      i32     = 1;
+    var i: i32 = 1;
     while i < argc {
-        arg.clear();
-        get_argv(i, arg);
+        let arg = view_argv(i);
 
         if eq(arg, "-ne") {
             opts.load_extensions = 0;
@@ -213,13 +243,13 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
 
             if eq(name, "help") {
                 if has_inline {
-                    format(err_buf, prog, ": unexpected argument for --help\n");
+                    set_err2(prog, ": unexpected argument for --help\n");
                     return false;
                 }
                 seen_help = true;
             } else if eq(name, "version") {
                 if has_inline {
-                    format(err_buf, prog, ": unexpected argument for --version\n");
+                    set_err2(prog, ": unexpected argument for --version\n");
                     return false;
                 }
                 seen_version = true;
@@ -228,105 +258,91 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
             } else if eq(name, "repl") {
                 seen_repl = true;
             } else if eq(name, "print") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --print\n");
+                        set_err2(prog, ": missing argument for --print\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
                 seen_print = true;
-                set_buf(print_val, next_v);
+                print_sp = store_span(v);
             } else if eq(name, "eval") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --eval\n");
+                        set_err2(prog, ": missing argument for --eval\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
                 seen_eval = true;
-                set_buf(eval_val, next_v);
+                eval_sp = store_span(v);
             } else if eq(name, "boot") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --boot\n");
+                        set_err2(prog, ": missing argument for --boot\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
-                set_buf(boot_buf, next_v);
+                boot_span = store_span(v);
             } else if eq(name, "system-prompt") {
                 seen_system_prompt = true;
             } else if eq(name, "agent") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --agent\n");
+                        set_err2(prog, ": missing argument for --agent\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
                 seen_agent = true;
-                set_buf(agent_val, next_v);
+                agent_sp = store_span(v);
             } else if eq(name, "model") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --model\n");
+                        set_err2(prog, ": missing argument for --model\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
-                set_buf(model_buf, next_v);
+                model_span = store_span(v);
                 opts.has_model = true;
             } else if eq(name, "thinking") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --thinking\n");
+                        set_err2(prog, ": missing argument for --thinking\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
                 seen_thinking = true;
-                set_buf(thinking_val, next_v);
+                thinking_val_sp = store_span(v);
             } else if eq(name, "max-tokens") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --max-tokens\n");
+                        set_err2(prog, ": missing argument for --max-tokens\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
-                let parsed, ok = parse_i64_strict(next_v);
+                let parsed, ok = parse_i64_strict(v);
                 if !ok {
-                    format(err_buf, prog, ": invalid integer for --max-tokens\n");
+                    set_err2(prog, ": invalid integer for --max-tokens\n");
                     return false;
                 }
                 max_tokens_val = parsed;
@@ -336,40 +352,37 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
                 if has_inline {
                     let parsed, ok = parse_i64_strict(inline_val);
                     if !ok {
-                        format(err_buf, prog, ": invalid integer for --compact\n");
+                        set_err2(prog, ": invalid integer for --compact\n");
                         return false;
                     }
                     compact_val = parsed;
                 } else if i + 1 >= argc {
                     compact_val = 12;
                 } else {
-                    next_v.clear();
-                    get_argv(i + 1, next_v);
-                    if next_v.len > 0 && next_v[0] == '-' {
+                    let nxt = view_argv(i + 1);
+                    if nxt.len > 0 && nxt[0] == '-' {
                         compact_val = 12;
                     } else {
                         i += 1;
-                        let parsed, ok = parse_i64_strict(next_v);
+                        let parsed, ok = parse_i64_strict(nxt);
                         if !ok {
-                            format(err_buf, prog, ": invalid integer for --compact\n");
+                            set_err2(prog, ": invalid integer for --compact\n");
                             return false;
                         }
                         compact_val = parsed;
                     }
                 }
             } else if eq(name, "session") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --session\n");
+                        set_err2(prog, ": missing argument for --session\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
-                set_buf(session_buf, next_v);
+                session_span = store_span(v);
                 opts.has_session_file = true;
             } else if eq(name, "no-session") {
                 opts.no_session = 1;
@@ -378,7 +391,7 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
             } else if eq(name, "continue") {
                 opts.continue_recent = 1;
             } else if eq(name, "chat") {
-                set_buf(layout_buf, "chat");
+                layout_span = store_span("chat");
                 opts.has_layout = true;
             } else if eq(name, "no-extensions") {
                 opts.load_extensions = 0;
@@ -387,25 +400,23 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
             } else if eq(name, "no-prompt-templates") {
                 opts.no_prompt_templates = 1;
             } else if eq(name, "prompt-template") {
-                next_v.clear();
-                if has_inline {
-                    next_v.append(inline_val);
-                } else {
+                var v = inline_val;
+                if !has_inline {
                     if i + 1 >= argc {
-                        format(err_buf, prog, ": missing argument for --prompt-template\n");
+                        set_err2(prog, ": missing argument for --prompt-template\n");
                         return false;
                     }
                     i += 1;
-                    get_argv(i, next_v);
+                    v = view_argv(i);
                 }
-                set_buf(template_buf, next_v);
+                template_span = store_span(v);
                 opts.has_prompt_template = true;
             } else if eq(name, "trust") || eq(name, "approve") {
                 seen_trust = true;
             } else if eq(name, "no-trust") || eq(name, "no-approve") {
                 seen_no_trust = true;
             } else {
-                format(err_buf, prog, ": invalid option ", arg, "\n");
+                set_err4(prog, ": invalid option ", arg, "\n");
                 return false;
             }
             i += 1;
@@ -426,10 +437,12 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
                 } else if c == 'a' {
                     seen_trust = true;
                 } else {
-                    err_buf.append(prog);
-                    err_buf.append(": invalid option -");
-                    err_buf.push(c);
-                    err_buf.push('\n');
+                    let off = arena.len;
+                    arena.append(prog);
+                    arena.append(": invalid option -");
+                    arena.push(c);
+                    arena.push('\n');
+                    err_span = Span { off: off, len: arena.len - off };
                     return false;
                 }
             }
@@ -437,7 +450,7 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
             continue;
         }
 
-        format(err_buf, prog, ": unexpected argument ", arg, "\n");
+        set_err4(prog, ": unexpected argument ", arg, "\n");
         return false;
     }
 
@@ -459,13 +472,13 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
     if seen_tui { mode_count += 1; }
     if seen_repl { mode_count += 1; }
     if mode_count > 1 {
-        err_buf.append("choose only one primary mode flag\n");
+        err_span = store_span("choose only one primary mode flag\n");
         return false;
     }
 
     if seen_print {
         opts.mode = MODE_PRINT;
-        set_buf(payload_buf, print_val);
+        payload_span = print_sp;
         opts.has_payload = true;
     } else if seen_tui {
         opts.mode = MODE_TUI;
@@ -473,13 +486,13 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
         opts.mode = MODE_REPL;
     } else if seen_eval {
         opts.mode = MODE_EVAL;
-        set_buf(payload_buf, eval_val);
+        payload_span = eval_sp;
         opts.has_payload = true;
     } else if seen_system_prompt {
         opts.mode = MODE_SYSTEM_PROMPT;
     } else if seen_agent {
         opts.mode = MODE_AGENT;
-        set_buf(payload_buf, agent_val);
+        payload_span = agent_sp;
         opts.has_payload = true;
     } else if seen_compact {
         opts.mode = MODE_COMPACT;
@@ -490,14 +503,14 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
         opts.resume = 0;
         opts.continue_recent = 0;
         opts.has_session_file = false;
-        session_buf.clear();
+        session_span = empty_sp;
     }
     if opts.resume != 0 && opts.continue_recent != 0 {
-        err_buf.append("--resume and --continue are mutually exclusive\n");
+        err_span = store_span("--resume and --continue are mutually exclusive\n");
         return false;
     }
     if seen_trust && seen_no_trust {
-        err_buf.append("--trust and --no-trust are mutually exclusive\n");
+        err_span = store_span("--trust and --no-trust are mutually exclusive\n");
         return false;
     }
     if seen_trust {
@@ -507,22 +520,22 @@ fn parse_args(argc: i32, tui_enabled: bool, default_boot: const u8[:]) -> bool {
         opts.trust_override = 0;
     }
     if seen_thinking {
-        if !valid_thinking(thinking_val) {
-            err_buf.append("invalid value for --thinking\n");
+        if !valid_thinking(span_bytes(thinking_val_sp)) {
+            err_span = store_span("invalid value for --thinking\n");
             return false;
         }
-        set_buf(thinking_buf, thinking_val);
+        thinking_span = thinking_val_sp;
         opts.has_thinking = true;
     }
     if seen_max_tokens {
         opts.max_tokens = max_tokens_val;
         if opts.max_tokens <= 0 {
-            err_buf.append("invalid value for --max-tokens\n");
+            err_span = store_span("invalid value for --max-tokens\n");
             return false;
         }
     }
     if opts.keep_recent < 0 {
-        err_buf.append("invalid value for --compact\n");
+        err_span = store_span("invalid value for --compact\n");
         return false;
     }
     return true;
@@ -545,32 +558,33 @@ fn append_opt_line(out: u8[>..]&, lhs: const u8[:], desc: const u8[:]) {
 }
 
 fn build_usage(prog_arg: const u8[:]) {
-    usage_buf.clear();
+    let off = arena.len;
     let prog = if prog_arg.len > 0 { prog_arg } else { "psi" };
-    format(usage_buf, "usage: ", prog, " [options]\n\n");
-    append_opt_line(usage_buf, "-h, --help", "show help");
-    append_opt_line(usage_buf, "-v, --version", "show version");
-    append_opt_line(usage_buf, "--tui", "run the inline interactive TUI");
-    append_opt_line(usage_buf, "--repl", "run the interactive line editor shell");
-    append_opt_line(usage_buf, "--print=TEXT", "run the bootstrap print-mode handler");
-    append_opt_line(usage_buf, "--eval=EXPR", "evaluate a Lua expression and print the result");
-    append_opt_line(usage_buf, "--boot=FILE", "override the Lua bootstrap file");
-    append_opt_line(usage_buf, "--system-prompt", "print the default coding-agent system prompt");
-    append_opt_line(usage_buf, "--agent=TEXT", "run a single coding-agent turn");
-    append_opt_line(usage_buf, "--model=MODEL", "model to use with --agent");
-    append_opt_line(usage_buf, "--thinking=LEVEL", "thinking level: off, minimal, low, medium, high, xhigh, max");
-    append_opt_line(usage_buf, "--max-tokens=N", "max output tokens for --agent");
-    append_opt_line(usage_buf, "--compact=N", "compact the current session, keeping the most recent N messages");
-    append_opt_line(usage_buf, "--session=FILE", "load and save a JSONL session file");
-    append_opt_line(usage_buf, "--no-session", "keep the session in memory without saving it");
-    append_opt_line(usage_buf, "-r, --resume", "pick a session to resume (TUI picker)");
-    append_opt_line(usage_buf, "-c, --continue", "continue the most recent session for the current directory");
-    append_opt_line(usage_buf, "--chat", "use the chat-style TUI (transcript flows into terminal scrollback)");
-    append_opt_line(usage_buf, "--no-extensions", "disable user extension discovery (alias -ne)");
-    append_opt_line(usage_buf, "--no-context-files", "disable AGENTS.md and CLAUDE.md discovery (alias -nc)");
-    append_opt_line(usage_buf, "--no-prompt-templates", "disable prompt template discovery (alias -np)");
-    append_opt_line(usage_buf, "--prompt-template=FILE", "load an extra prompt template file or directory");
-    append_opt_line(usage_buf, "-a, --trust", "trust this directory's .psi resources (alias --approve)");
-    append_opt_line(usage_buf, "--no-trust", "skip this directory's .psi resources (aliases --no-approve, -na)");
-    usage_buf.append("\n  --compact without N defaults to 12.\n");
+    format(arena, "usage: ", prog, " [options]\n\n");
+    append_opt_line(arena, "-h, --help", "show help");
+    append_opt_line(arena, "-v, --version", "show version");
+    append_opt_line(arena, "--tui", "run the inline interactive TUI");
+    append_opt_line(arena, "--repl", "run the interactive line editor shell");
+    append_opt_line(arena, "--print=TEXT", "run the bootstrap print-mode handler");
+    append_opt_line(arena, "--eval=EXPR", "evaluate a Lua expression and print the result");
+    append_opt_line(arena, "--boot=FILE", "override the Lua bootstrap file");
+    append_opt_line(arena, "--system-prompt", "print the default coding-agent system prompt");
+    append_opt_line(arena, "--agent=TEXT", "run a single coding-agent turn");
+    append_opt_line(arena, "--model=MODEL", "model to use with --agent");
+    append_opt_line(arena, "--thinking=LEVEL", "thinking level: off, minimal, low, medium, high, xhigh, max");
+    append_opt_line(arena, "--max-tokens=N", "max output tokens for --agent");
+    append_opt_line(arena, "--compact=N", "compact the current session, keeping the most recent N messages");
+    append_opt_line(arena, "--session=FILE", "load and save a JSONL session file");
+    append_opt_line(arena, "--no-session", "keep the session in memory without saving it");
+    append_opt_line(arena, "-r, --resume", "pick a session to resume (TUI picker)");
+    append_opt_line(arena, "-c, --continue", "continue the most recent session for the current directory");
+    append_opt_line(arena, "--chat", "use the chat-style TUI (transcript flows into terminal scrollback)");
+    append_opt_line(arena, "--no-extensions", "disable user extension discovery (alias -ne)");
+    append_opt_line(arena, "--no-context-files", "disable AGENTS.md and CLAUDE.md discovery (alias -nc)");
+    append_opt_line(arena, "--no-prompt-templates", "disable prompt template discovery (alias -np)");
+    append_opt_line(arena, "--prompt-template=FILE", "load an extra prompt template file or directory");
+    append_opt_line(arena, "-a, --trust", "trust this directory's .psi resources (alias --approve)");
+    append_opt_line(arena, "--no-trust", "skip this directory's .psi resources (aliases --no-approve, -na)");
+    arena.append("\n  --compact without N defaults to 12.\n");
+    usage_span = Span { off: off, len: arena.len - off };
 }

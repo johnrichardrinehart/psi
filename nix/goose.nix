@@ -11,6 +11,8 @@ stdenv.mkDerivation {
   version = "0-unstable-${goose-src.shortRev or "dev"}";
   src = goose-src;
 
+  patches = [ ./goose-psi-perf.patch ];
+
   nativeBuildInputs = [
     cmake
     ninja
@@ -28,7 +30,7 @@ stdenv.mkDerivation {
     install -Dm755 goose "$out/bin/goose"
     mkdir -p "$out/share/goose"
     cp -r tcclib "$out/share/goose/tcclib"
-    cp -r "$src/stdlib" "$out/share/goose/stdlib"
+    cp -r ../stdlib "$out/share/goose/stdlib"
     runHook postInstall
   '';
 
